@@ -1,39 +1,30 @@
-// Control remoto (F8) sobre Supabase Realtime + un puñado de funciones SQL.
-// Reemplaza la implementación anterior sobre Firebase — misma forma
-// pública (mismos nombres/firmas de función que ya consumen
-// TeleprompterPage/RemoteControlPage/PairingModal a través de
-// remoteStore.ts), backend distinto por completo.
+// Control remoto (F8) — SOLO por la red local, sin base de datos.
 //
-// Arquitectura:
-//   - La existencia/expiración/único-remoto de una sesión vive en la tabla
-//     remote_sessions (ver supabase/remote_sessions.sql), pero NUNCA se
-//     accede a ella directamente: todo pasa por 4 funciones SQL
-//     (create_remote_session / get_remote_session / join_remote_session /
-//     end_remote_session) llamadas con supabase.rpc(). La tabla tiene RLS
-//     habilitado y SIN políticas — el acceso directo está bloqueado del
-//     todo, a propósito.
-//   - Los comandos (remoto→host) y el snapshot de reproducción
-//     (host→remoto) viajan por Broadcast de Realtime, nunca por la tabla.
-//   - Quién es "el remoto autorizado" (remoteUid) SIEMPRE sale de la tabla
-//     (get_remote_session), nunca de Presence — Presence solo se usa como
-//     disparador para volver a confirmar contra la tabla, y para saber si
-//     ese remoto ya confirmado está conectado ahora mismo
-//     (remoteConnected). Ver el bloque "Presence + autorización" más abajo.
+// Antes: la sesión vivía en una tabla de Supabase y los comandos podían
+// viajar por internet (Realtime). Eso tenía dos problemas reportados: lag
+// (todo iba y volvía por la nube) y que cualquiera con el QR podía
+// controlar el teleprompter desde cualquier lugar. Además el proyecto de
+// Supabase se "dormía" por inactividad y el control dejaba de funcionar.
 //
-// LÍMITE CONOCIDO (pendiente para F8.6, no se resuelve acá): los canales de
-// Realtime son públicos — cualquiera que conozca el sessionId (va en la URL
-// del QR, no es secreto) puede conectarse directo al canal y observar los
-// mensajes de broadcast "command", incluido el senderId real que usa el
-// remoto legítimo. Nada impide que ese tercero reenvíe un comando
-// suplantando ese mismo senderId. Cerrar esto del todo requiere canales
-// privados de Supabase (RLS sobre realtime.messages) + alguna forma de
-// autenticar al remoto ante esa RLS (por ejemplo, Auth anónima) — se deja
-// documentado como trabajo pendiente, no se implementa ahora.
-import type { RealtimeChannel } from '@supabase/supabase-js'
+// Ahora:
+//   - La sesión es solo un código secreto aleatorio que genera el propio
+//     teleprompter (va en el QR). No hay nada guardado en ningún servidor.
+//   - Los comandos y el estado de reproducción viajan EXCLUSIVAMENTE por
+//     una conexión directa WebRTC limitada a direcciones de red local (ver
+//     remoteWebrtc.ts): si los dos celulares no están en la misma WiFi, la
+//     conexión no se abre y el control no funciona — a propósito.
+//   - Para el primer contacto (intercambiar oferta/respuesta de WebRTC) se
+//     usan relays públicos, cifrado con el código del QR (ver
+//     remoteSignaling.ts). Es un puñado de mensajes al emparejar o
+//     reconectar; nunca comandos.
+//
+// La forma pública (nombres/firmas que consumen remoteStore.ts,
+// TeleprompterPage, RemoteControlPage y PairingModal) se mantiene casi
+// igual que con Supabase; ver más abajo los pocos cambios.
 import { CALIBRATION_RANGES, type MirrorMode, type TextAlign } from '../engine/calibrationEngine'
 import type { TeleprompterStatus } from '../engine/teleprompterEngine'
-import { createWebrtcLink, type RemoteWireEvent, type WebrtcLink, type WebrtcSignal } from './remoteWebrtc'
-import { getSupabaseClient } from './supabase'
+import { openSignalingRoom, type SignalingRoom, type SignalingStatus } from './remoteSignaling'
+import { createPeerLink, isWebrtcSupported, type PeerLink, type RemoteWireEvent } from './remoteWebrtc'
 
 export type RemoteSessionStatus = 'waiting' | 'paired' | 'ended'
 
@@ -110,7 +101,7 @@ export interface RemoteCommand {
   commandId: string
   issuedAt: number
   // Id del remoto que lo mandó. El host lo compara contra el remoto
-  // actualmente registrado (por Presence) y descarta cualquier comando que
+  // actualmente autorizado (el que está conectado por la red local) y descarta cualquier comando que
   // no coincida — así un tercero que de algún modo llegue a este canal no
   // puede inyectar comandos.
   senderId: string
@@ -209,9 +200,8 @@ export interface RemotePlayback {
   updatedAt: number
   // B.1: cuando el host cambia de guion sin cortar el emparejamiento (la
   // sesión sobrevive el cambio — ver TeleprompterPage.tsx), el título fijado
-  // en create_remote_session (columna script_title) queda desactualizado.
-  // No hace falta una función SQL para corregirlo — es puramente cosmético
-  // — así que se republica acá, junto al snapshot de reproducción, y
+  // al crear la sesión queda desactualizado. Es puramente cosmético, así
+  // que se republica acá, junto al snapshot de reproducción, y
   // subscribeToSession lo aplica sobre `scriptTitle` del lado del remoto.
   // Opcional: mientras el guion nuevo todavía no terminó de cargar, se
   // publica sin este campo (undefined), y subscribeToSession lo ignora en
@@ -258,37 +248,34 @@ export interface RemoteNotice {
   at: number
 }
 
+
+// Por qué el remoto todavía no está conectado — para mostrar un mensaje
+// útil en vez de un "Conectando..." eterno:
+//   - 'not-found': no respondió ningún teleprompter (no está abierto en la
+//     pantalla de control remoto, o el código es de una sesión ya cerrada).
+//   - 'different-network': el teleprompter respondió, pero los dos
+//     dispositivos no se ven por la red local → no están en la misma WiFi
+//     (o la red aísla a los clientes entre sí). Del lado del host indica
+//     que un celular intentó conectarse desde otra red.
+//   - 'occupied': ya hay otro control conectado a este teleprompter.
+//   - 'no-internet': no se pudo llegar a ningún relay para el primer
+//     contacto.
+export type RemoteConnectionIssue = 'not-found' | 'different-network' | 'occupied' | 'no-internet'
+
 export interface RemoteSession {
-  // Id del remoto emparejado, o null si todavía no se unió nadie. SIEMPRE
-  // viene de la tabla (get_remote_session), nunca de Presence directamente
-  // — Presence es público (cualquiera que conozca el sessionId puede
-  // conectarse al canal y hacer track() sin haber pasado por
-  // join_remote_session), así que no es una fuente confiable de "quién es
-  // el remoto autorizado". Ver ensureChannel()/scheduleRemoteUidRefresh()
-  // más abajo para cómo se mantiene actualizado.
+  // Id del remoto autorizado (el último que se conectó por la red local),
+  // o null si todavía no se conectó ninguno. Del lado del remoto es su
+  // propio id.
   remoteUid: string | null
-  // true solo si, ADEMÁS de lo anterior, hay un cliente trackeado en
-  // Presence con clientId === remoteUid ahora mismo. Un track() con un
-  // clientId distinto (por ejemplo alguien que entra al canal sin llamar a
-  // join_remote_session) nunca enciende esto.
+  // true mientras la conexión directa con ese remoto está abierta.
   remoteConnected: boolean
-  // B.4: true si hay un cliente trackeado en Presence con role:"host" en
-  // este canal AHORA MISMO — a diferencia de remoteUid/remoteConnected, no
-  // hace falta confirmar nada contra la tabla (solo puede haber un host
-  // por sesión, y falsificar esto en Presence como máximo hace que el
-  // remoto muestre "conectado" de más un instante — el mismo límite ya
-  // documentado al principio de este archivo, no un problema nuevo). Lo
-  // usa el REMOTO para saber si el teleprompter se cayó (recarga, se
-  // cortó la red) y mostrar un estado claro en vez de seguir diciendo
-  // "Conectado" con nadie del otro lado. Arranca en `true` (optimista):
-  // el primer instante tras unirse, antes de que llegue el primer sync de
-  // Presence, es mucho más común que el host SÍ esté ahí (recién trackeó
-  // su propia presencia al crear la sesión) que lo contrario — arrancar en
-  // `false` solo generaría un parpadeo de "reconectando" en el camino feliz.
+  // Lo usa el REMOTO: true mientras la conexión directa con el
+  // teleprompter está abierta. El host siempre se ve a sí mismo presente.
   hostPresent: boolean
   status: RemoteSessionStatus
-  // Cosmético únicamente: nunca se sube el contenido del guion.
+  // Cosmético únicamente: nunca se manda el contenido del guion.
   scriptTitle: string
+  connectionIssue: RemoteConnectionIssue | null
   command?: RemoteCommand | null
   playback?: RemotePlayback | null
   calibration?: RemoteCalibration | null
@@ -300,25 +287,37 @@ export interface RemoteSession {
 }
 
 // ---------------------------------------------------------------------
-// Ids aleatorios del lado del cliente (remoto). El id de sesión y el
-// host_token los genera el servidor (dentro de create_remote_session, con
-// gen_random_uuid()) — acá solo hace falta generar el id del cliente remoto
-// y el id de cada comando. Se usa crypto.getRandomValues() en vez de
-// crypto.randomUUID() por compatibilidad más amplia (algunos navegadores/
-// WebViews que abren el QR pueden no tener randomUUID); misma cantidad de
-// aleatoriedad (128 bits).
+// Ids aleatorios. crypto.getRandomValues() en vez de crypto.randomUUID()
+// por compatibilidad más amplia (algunos WebViews que abren el QR no
+// tienen randomUUID).
 // ---------------------------------------------------------------------
-function generateRandomId(): string {
-  const bytes = new Uint8Array(16)
+function randomBytes(length: number): Uint8Array {
+  const bytes = new Uint8Array(length)
   crypto.getRandomValues(bytes)
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return bytes
+}
+
+function generateRandomId(): string {
+  return Array.from(randomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+// Código de sesión: 128 bits aleatorios en base64url (22 caracteres). Es a
+// la vez el "nombre" de la sala de señalización y la clave de cifrado de
+// esos mensajes (ver remoteSignaling.ts) — nunca sale del QR/enlace.
+function generateSessionId(): string {
+  let binary = ''
+  for (const b of randomBytes(16)) binary += String.fromCharCode(b)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+export function isValidSessionId(sessionId: string): boolean {
+  return /^[A-Za-z0-9_-]{16,64}$/.test(sessionId)
 }
 
 const REMOTE_CLIENT_ID_STORAGE_KEY = 'robress:remoteClientId'
 
-// Persistido en localStorage: si el remoto recarga la página, vuelve a
-// unirse a SU MISMA sesión (join_remote_session lo reconoce por este id)
-// en vez de encontrarla "ocupada" por sí mismo.
+// Persistido en localStorage: si el remoto recarga la página, el host lo
+// reconoce como el mismo control y no como uno nuevo.
 export function getRemoteClientId(): string {
   try {
     const stored = window.localStorage.getItem(REMOTE_CLIENT_ID_STORAGE_KEY)
@@ -330,382 +329,278 @@ export function getRemoteClientId(): string {
   try {
     window.localStorage.setItem(REMOTE_CLIENT_ID_STORAGE_KEY, id)
   } catch {
-    // Si no se pudo guardar, se sigue con un id en memoria: no se cae la
-    // función, solo se pierde la persistencia entre recargas.
+    // Sin persistencia: se sigue con un id en memoria.
   }
   return id
 }
 
+// crypto.subtle solo existe en contextos seguros (HTTPS o localhost): si
+// alguien abre la app por http://<ip-local>, el control remoto no está
+// disponible y se dice claramente en vez de fallar a medias.
+export function isRemoteControlSupported(): boolean {
+  return (
+    isWebrtcSupported() &&
+    typeof WebSocket !== 'undefined' &&
+    typeof crypto !== 'undefined' &&
+    typeof crypto.subtle !== 'undefined'
+  )
+}
+
+const UNSUPPORTED_ERROR = 'Este navegador no permite el control remoto (hace falta abrir la app por https).'
+
 // ---------------------------------------------------------------------
-// Un canal de Realtime por sesión, compartido entre todo lo que necesite
-// hablar de esa sesión dentro de la misma pestaña (comandos, playback,
-// presencia, estado de conexión) — evita abrir un socket nuevo por cada
-// operación. Vive mientras dura la suscripción de subscribeToSession(); si
-// se llama a sendCommand/publishPlayback antes de eso, se crea sobre la
-// marcha.
+// Mensajes de señalización (viajan cifrados por los relays — ver
+// remoteSignaling.ts). Solo negociación, nunca comandos.
 // ---------------------------------------------------------------------
-interface PresencePayload {
+type SignalMessage =
+  | { t: 'offer'; from: string; conn: string; sdp: RTCSessionDescriptionInit }
+  | { t: 'answer'; to: string; conn: string; sdp: RTCSessionDescriptionInit; title: string }
+  | { t: 'occupied'; to: string; conn: string }
+  | { t: 'ended' }
+
+function isSdp(value: unknown): value is RTCSessionDescriptionInit {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as RTCSessionDescriptionInit).type === 'string' &&
+    typeof (value as RTCSessionDescriptionInit).sdp === 'string'
+  )
+}
+
+function parseSignal(raw: unknown): SignalMessage | null {
+  if (typeof raw !== 'object' || raw === null) return null
+  const m = raw as Record<string, unknown>
+  switch (m.t) {
+    case 'offer':
+      return typeof m.from === 'string' && typeof m.conn === 'string' && isSdp(m.sdp)
+        ? { t: 'offer', from: m.from, conn: m.conn, sdp: m.sdp }
+        : null
+    case 'answer':
+      return typeof m.to === 'string' && typeof m.conn === 'string' && isSdp(m.sdp)
+        ? { t: 'answer', to: m.to, conn: m.conn, sdp: m.sdp, title: typeof m.title === 'string' ? m.title : '' }
+        : null
+    case 'occupied':
+      return typeof m.to === 'string' && typeof m.conn === 'string' ? { t: 'occupied', to: m.to, conn: m.conn } : null
+    case 'ended':
+      return { t: 'ended' }
+    default:
+      return null
+  }
+}
+
+// ---------------------------------------------------------------------
+// Una entrada por sesión y por pestaña (host o remoto). Vive en este
+// módulo, fuera de React: el host la mantiene mientras exista la sesión
+// (sobrevive el desmontaje de TeleprompterPage al cambiar de guion o ir a
+// Ayuda, sin cortar la conexión); el remoto, mientras alguien esté
+// suscripto (RemoteControlPage montada).
+// ---------------------------------------------------------------------
+type HostCachedKind = 'playback' | 'calibration' | 'scriptList'
+
+interface SessionEntry {
+  sessionId: string
   role: 'host' | 'remote'
-  clientId?: string
+  clientId: string
+  state: RemoteSession
+  listeners: Set<(session: RemoteSession | null) => void>
+  signaling: SignalingRoom | null
+  signalingReady: Promise<SignalingRoom | null>
+  signalingStatus: SignalingStatus
+  link: PeerLink | null
+  linkConn: string | null
+  destroyed: boolean
+  timers: Set<ReturnType<typeof setTimeout>>
+  // Host: último snapshot de cada tipo, para reenviarlo apenas se
+  // (re)conecta un remoto — así ve el estado real al instante aunque el
+  // teleprompter esté en pausa y no publique nada nuevo.
+  cachedPayloads: Partial<Record<HostCachedKind, unknown>>
+  lastAnswer: { conn: string; message: SignalMessage } | null
+  // Remoto
+  searchStartedAt: number
+  offerMessage: SignalMessage | null
+  offerRepublishCount: number
+  offerTimer: ReturnType<typeof setTimeout> | null
+  attemptTimer: ReturnType<typeof setTimeout> | null
+  rotateTimer: ReturnType<typeof setTimeout> | null
+  issueInterval: ReturnType<typeof setInterval> | null
+  idleCleanupTimer: ReturnType<typeof setTimeout> | null
+  onVisibility: (() => void) | null
 }
 
-interface RemoteAuthState {
-  remoteUid: string | null
-  remoteConnected: boolean
-  // B.4: ver el comentario de RemoteSession.hostPresent.
-  hostPresent: boolean
-}
+const registry = new Map<string, SessionEntry>()
 
-interface ChannelEntry {
-  channel: RealtimeChannel
-  lastStatus: string
-  statusListeners: Set<(status: string) => void>
-  commandListeners: Set<(command: RemoteCommand) => void>
-  playbackListeners: Set<(playback: RemotePlayback) => void>
-  calibrationListeners: Set<(calibration: RemoteCalibration) => void>
-  scriptListListeners: Set<(list: RemoteScriptList) => void>
-  noticeListeners: Set<(notice: RemoteNotice) => void>
-  endedListeners: Set<() => void>
-  // Emite cada vez que cambia remoteUid (confirmado por la tabla),
-  // remoteConnected (Presence coincidiendo con ese remoteUid) o hostPresent
-  // (Presence con role:"host").
-  remoteStateListeners: Set<(state: RemoteAuthState) => void>
-  // remoteUid confirmado por la tabla — NUNCA se pisa con un valor que
-  // venga solo de Presence. Ver scheduleRemoteUidRefresh().
-  confirmedRemoteUid: string | null
-  lastRefreshRequestedAt: number
-  refreshSeq: number
-  // Atajo P2P opcional (ver remoteWebrtc.ts) — null hasta que el host o el
-  // remoto llaman a ensureWebrtcLink() la primera vez; a partir de ahí vive
-  // mientras dure el canal, sin importar si la negociación llegó a cerrar
-  // un DataChannel o no (sendWireEvent() chequea isOpen() en cada envío).
-  webrtcLink: WebrtcLink | null
-  // Fan-out compartido entre Supabase broadcast y el DataChannel P2P — se
-  // asigna dentro de ensureChannel() (necesita cerrar sobre los *Listeners
-  // de esa misma entry) y lo usa ensureWebrtcLink() para que los mensajes
-  // que lleguen por el DataChannel terminen en los mismos listeners.
-  dispatchWireEvent?: (kind: RemoteWireEvent, payload: unknown) => void
-}
-
-const channelRegistry = new Map<string, ChannelEntry>()
-
-// Punto 1 del pedido de corrección: si llega un comando con un senderId
-// que no coincide, se vuelve a confirmar contra la tabla por si el remoto
-// real recién se unió y todavía no llegó el sync de Presence — pero como
-// máximo cada REMOTE_UID_REFRESH_THROTTLE_MS, para no convertir un aluvión
-// de comandos falsos en un aluvión de llamadas a get_remote_session.
-const REMOTE_UID_REFRESH_THROTTLE_MS = 2000
-
-function channelName(sessionId: string): string {
-  return `session:${sessionId}`
-}
-
-// true solo si hay un cliente trackeado en Presence con clientId
-// EXACTAMENTE igual al remoteUid ya confirmado por la tabla (punto 2 del
-// pedido de corrección) — un track() con cualquier otro clientId no cuenta,
-// aunque tenga role:"remote".
-function isRemotePresent(channel: RealtimeChannel, confirmedRemoteUid: string | null): boolean {
-  if (!confirmedRemoteUid) return false
-  const state = channel.presenceState<PresencePayload>()
-  for (const key in state) {
-    if (state[key].some((p) => p.role === 'remote' && p.clientId === confirmedRemoteUid)) return true
+function initialState(partial: Partial<RemoteSession>): RemoteSession {
+  return {
+    remoteUid: null,
+    remoteConnected: false,
+    hostPresent: false,
+    status: 'waiting',
+    scriptTitle: '',
+    connectionIssue: null,
+    command: null,
+    playback: null,
+    calibration: null,
+    scriptList: null,
+    notice: null,
+    ...partial,
   }
-  return false
 }
 
-// B.4: solo puede haber un host por sesión (nunca hace falta comparar
-// clientId como isRemotePresent) — basta con que ALGUIEN esté trackeado
-// con role:"host" en el canal ahora mismo.
-function isHostPresent(channel: RealtimeChannel): boolean {
-  const state = channel.presenceState<PresencePayload>()
-  for (const key in state) {
-    if (state[key].some((p) => p.role === 'host')) return true
+function update(entry: SessionEntry, patch: Partial<RemoteSession>): void {
+  if (entry.destroyed) return
+  entry.state = { ...entry.state, ...patch }
+  const snapshot = entry.state
+  entry.listeners.forEach((fn) => fn(snapshot))
+}
+
+function later(entry: SessionEntry, fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(() => {
+    entry.timers.delete(timer)
+    if (!entry.destroyed) fn()
+  }, ms)
+  entry.timers.add(timer)
+  return timer
+}
+
+function clearLater(entry: SessionEntry, timer: ReturnType<typeof setTimeout> | null): null {
+  if (timer) {
+    clearTimeout(timer)
+    entry.timers.delete(timer)
   }
-  return false
+  return null
 }
 
-function emitRemoteState(entry: ChannelEntry): void {
-  const state: RemoteAuthState = {
-    remoteUid: entry.confirmedRemoteUid,
-    remoteConnected: isRemotePresent(entry.channel, entry.confirmedRemoteUid),
-    hostPresent: isHostPresent(entry.channel),
-  }
-  entry.remoteStateListeners.forEach((fn) => fn(state))
-}
-
-// Vuelve a confirmar remoteUid contra la tabla (get_remote_session) — nunca
-// contra Presence. Se llama desde el sync de Presence (para detectar que un
-// remoto real se unió) y desde requestRemoteUidRefresh() (cuando el host
-// ve un senderId que no reconoce). Ignora respuestas fuera de orden
-// (refreshSeq) y, si la llamada falla, deja el último valor confirmado tal
-// cual — nunca lo borra por un error de red pasajero.
-function scheduleRemoteUidRefresh(sessionId: string, entry: ChannelEntry): void {
-  const now = Date.now()
-  if (now - entry.lastRefreshRequestedAt < REMOTE_UID_REFRESH_THROTTLE_MS) return
-  entry.lastRefreshRequestedAt = now
-  const seq = ++entry.refreshSeq
-  getSession(sessionId).then((fresh) => {
-    if (seq !== entry.refreshSeq) return // llegó una solicitud más nueva mientras esta viajaba
-    if (fresh === null) return // fallo de red/servidor: se mantiene el último remoteUid confirmado
-    entry.confirmedRemoteUid = fresh.remoteUid
-    emitRemoteState(entry)
-  })
-}
-
-// Punto 1 del pedido de corrección: expuesta para que TeleprompterPage la
-// llame cuando un comando llega con un senderId que no reconoce.
-export function requestRemoteUidRefresh(sessionId: string): void {
-  if (!getSupabaseClient()) return
-  const entry = channelRegistry.get(sessionId)
-  if (!entry) return
-  scheduleRemoteUidRefresh(sessionId, entry)
-}
-
-function ensureChannel(client: NonNullable<ReturnType<typeof getSupabaseClient>>, sessionId: string): ChannelEntry {
-  const existing = channelRegistry.get(sessionId)
-  if (existing) return existing
-
-  const statusListeners = new Set<(status: string) => void>()
-  const commandListeners = new Set<(command: RemoteCommand) => void>()
-  const playbackListeners = new Set<(playback: RemotePlayback) => void>()
-  const calibrationListeners = new Set<(calibration: RemoteCalibration) => void>()
-  const scriptListListeners = new Set<(list: RemoteScriptList) => void>()
-  const noticeListeners = new Set<(notice: RemoteNotice) => void>()
-  const endedListeners = new Set<() => void>()
-  const remoteStateListeners = new Set<(state: RemoteAuthState) => void>()
-
-  const channel = client.channel(channelName(sessionId), {
-    config: {
-      broadcast: { self: false },
-      presence: { enabled: true },
-    },
-  })
-
-  const entry: ChannelEntry = {
-    channel,
-    lastStatus: 'CONNECTING',
-    statusListeners,
-    commandListeners,
-    playbackListeners,
-    calibrationListeners,
-    scriptListListeners,
-    noticeListeners,
-    endedListeners,
-    remoteStateListeners,
-    confirmedRemoteUid: null,
-    lastRefreshRequestedAt: 0,
-    refreshSeq: 0,
-    webrtcLink: null,
-  }
-  channelRegistry.set(sessionId, entry)
-
-  // Único punto de entrada para un mensaje "de la ruta caliente" (comando/
-  // playback/calibración/lista/aviso) sin importar por cuál transporte
-  // llegó — Supabase broadcast (abajo) o el DataChannel P2P (ver
-  // ensureWebrtcLink). Mantiene un solo lugar donde vive el fan-out hacia
-  // los listeners por tipo, en vez de duplicar ese switch en dos lugares.
-  function dispatchWireEvent(kind: RemoteWireEvent, payload: unknown): void {
-    switch (kind) {
-      case 'command':
-        commandListeners.forEach((fn) => fn(payload as RemoteCommand))
-        return
-      case 'playback':
-        playbackListeners.forEach((fn) => fn(payload as RemotePlayback))
-        return
-      case 'calibration':
-        calibrationListeners.forEach((fn) => fn(payload as RemoteCalibration))
-        return
-      case 'scriptList':
-        scriptListListeners.forEach((fn) => fn(payload as RemoteScriptList))
-        return
-      case 'notice':
-        noticeListeners.forEach((fn) => fn(payload as RemoteNotice))
-        return
-    }
-  }
-  entry.dispatchWireEvent = dispatchWireEvent
-
-  channel
-    .on<RemoteCommand>('broadcast', { event: 'command' }, ({ payload }) => dispatchWireEvent('command', payload))
-    .on<RemotePlayback>('broadcast', { event: 'playback' }, ({ payload }) => dispatchWireEvent('playback', payload))
-    .on<RemoteCalibration>('broadcast', { event: 'calibration' }, ({ payload }) =>
-      dispatchWireEvent('calibration', payload),
-    )
-    .on<RemoteScriptList>('broadcast', { event: 'scriptList' }, ({ payload }) =>
-      dispatchWireEvent('scriptList', payload),
-    )
-    .on<RemoteNotice>('broadcast', { event: 'notice' }, ({ payload }) => dispatchWireEvent('notice', payload))
-    .on('broadcast', { event: 'ended' }, () => {
-      endedListeners.forEach((fn) => fn())
-    })
-    // Señalización P2P (ver remoteWebrtc.ts) — registrada ACÁ, antes del
-    // primer subscribe(), como pide el cliente de Realtime para cualquier
-    // binding de broadcast; el link en sí (entry.webrtcLink) puede crearse
-    // más tarde — handleSignal() es un no-op mientras no exista.
-    .on<WebrtcSignal>('broadcast', { event: 'webrtc-signal' }, ({ payload }) => {
-      entry.webrtcLink?.handleSignal(payload)
-    })
-    .on('presence', { event: 'sync' }, () => {
-      // Recalcula remoteConnected con lo que ya se sabía confirmado, y de
-      // paso pide reconfirmar contra la tabla (sujeto al throttle) por si
-      // este sync es justo el de un remoto nuevo uniéndose.
-      emitRemoteState(entry)
-      scheduleRemoteUidRefresh(sessionId, entry)
-    })
-    .subscribe((status) => {
-      entry.lastStatus = status
-      statusListeners.forEach((fn) => fn(status))
-    })
-
-  return entry
-}
-
-// Arranca (si todavía no existe) el atajo P2P de esta sesión — host y
-// remoto la llaman desde su propio punto de entrada (trackHostPresence /
-// joinSessionAsRemote) con su rol correspondiente. Idempotente: una
-// recarga de página siempre pasa por ensureChannel() primero (que crea una
-// entry nueva con webrtcLink:null), así que esta guarda solo evita
-// reiniciar la negociación si algo dentro de la MISMA pestaña ya la inició
-// (p. ej. trackHostPresence() se llama varias veces: crear, retomar,
-// remontar TeleprompterPage).
-function ensureWebrtcLink(entry: ChannelEntry, role: 'host' | 'remote'): void {
-  if (entry.webrtcLink) return
-  const link = createWebrtcLink({
+function createEntry(sessionId: string, role: 'host' | 'remote', state: RemoteSession): SessionEntry {
+  return {
+    sessionId,
     role,
-    sendSignal: (message) => void entry.channel.send({ type: 'broadcast', event: 'webrtc-signal', payload: message }),
-    onMessage: (kind, payload) => entry.dispatchWireEvent?.(kind, payload),
-  })
-  entry.webrtcLink = link
-  // start() recién tiene sentido (y solo hace algo real para 'remote',
-  // quien ofrece) una vez que el canal de señalización está SUBSCRIBED —
-  // sendSignal() necesita poder mandar la oferta ya mismo, no encolarla a
-  // ciegas contra un canal que todavía está uniéndose.
-  waitForSubscribed(entry).then(() => link.start())
+    clientId: getRemoteClientId(),
+    state,
+    listeners: new Set(),
+    signaling: null,
+    signalingReady: Promise.resolve(null),
+    signalingStatus: 'connecting',
+    link: null,
+    linkConn: null,
+    destroyed: false,
+    timers: new Set(),
+    cachedPayloads: {},
+    lastAnswer: null,
+    searchStartedAt: Date.now(),
+    offerMessage: null,
+    offerRepublishCount: 0,
+    offerTimer: null,
+    attemptTimer: null,
+    rotateTimer: null,
+    issueInterval: null,
+    idleCleanupTimer: null,
+    onVisibility: null,
+  }
 }
 
-// Envía por el DataChannel P2P si está abierto AHORA MISMO; si no (todavía
-// negociando, red que bloquea P2P, o WebRTC ni siquiera soportado), cae a
-// Supabase broadcast exactamente como se hacía antes de este atajo —
-// ningún llamador necesita saber cuál de los dos se usó.
-async function sendWireEvent(entry: ChannelEntry, kind: RemoteWireEvent, payload: unknown): Promise<void> {
-  if (entry.webrtcLink?.send(kind, payload)) return
-  await entry.channel.send({ type: 'broadcast', event: kind, payload })
-}
-
-function waitForSubscribed(entry: ChannelEntry): Promise<void> {
-  if (entry.lastStatus === 'SUBSCRIBED') return Promise.resolve()
-  return new Promise((resolve) => {
-    const fn = (status: string) => {
-      if (status === 'SUBSCRIBED') {
-        entry.statusListeners.delete(fn)
-        resolve()
+function startSignaling(entry: SessionEntry, onSignal: (message: SignalMessage) => void): void {
+  entry.signalingReady = openSignalingRoom({
+    secret: entry.sessionId,
+    onMessage: (raw) => {
+      const message = parseSignal(raw)
+      if (message && !entry.destroyed) onSignal(message)
+    },
+    onStatus: (status) => {
+      entry.signalingStatus = status
+    },
+  }).then(
+    (room) => {
+      if (entry.destroyed) {
+        room.close()
+        return null
       }
-    }
-    entry.statusListeners.add(fn)
+      entry.signaling = room
+      return room
+    },
+    (err) => {
+      console.error('[remote] no se pudo abrir la señalización:', err)
+      return null
+    },
+  )
+}
+
+function publishSignal(entry: SessionEntry, message: SignalMessage): void {
+  void entry.signalingReady.then((room) => {
+    if (room && !entry.destroyed) room.publish(message)
   })
 }
 
-function releaseChannel(client: NonNullable<ReturnType<typeof getSupabaseClient>>, sessionId: string) {
-  const entry = channelRegistry.get(sessionId)
-  if (!entry) return
-  channelRegistry.delete(sessionId)
-  entry.webrtcLink?.destroy()
-  client.removeChannel(entry.channel)
+// Cierra el enlace actual SIN disparar la lógica de "se perdió la
+// conexión": se suelta la referencia antes de cerrar, así el onClose del
+// propio enlace (que compara contra entry.link) no hace nada.
+function closeLink(entry: SessionEntry): void {
+  const link = entry.link
+  entry.link = null
+  entry.linkConn = null
+  link?.close()
 }
 
-// F8.6 (PWA): antes de intentar CONECTAR (crear una sesión como host, o
-// unirse como remoto) — nunca para comandos ya en curso, eso no se toca —
-// se falla rápido y claro en vez de dejar un spinner colgado:
-// 1) si el navegador ya sabe que no hay red (`navigator.onLine === false`),
-//    ni se intenta la llamada;
-// 2) si la red está "arriba pero degradada" (no rechaza, tampoco responde),
-//    CONNECTION_TIMEOUT_MS pone un límite — sin esto, `await client.rpc()`
-//    podría quedarse esperando indefinidamente.
-const CONNECTION_TIMEOUT_MS = 9000
-const OFFLINE_ERROR = 'Sin conexión a internet. El control remoto necesita internet para emparejar los dispositivos.'
-const TIMEOUT_ERROR = 'No se pudo conectar (tiempo de espera agotado). Revisá tu conexión e intentá de nuevo.'
-
-function isOffline(): boolean {
-  return typeof navigator !== 'undefined' && navigator.onLine === false
-}
-// Cualquier fallo de red que NO sea nuestro timeout manual (típicamente
-// `TypeError: Failed to fetch`, que el navegador lanza cuando el request ni
-// siquiera llega a completarse: sin señal, DNS/CORS, un bloqueador de
-// contenido, o el propio backend de Supabase inalcanzable un instante) caía
-// antes por un `throw err` que nadie en la cadena de llamadas atrapaba —
-// quedaba como una promesa rechazada sin manejar y la pantalla se congelaba
-// en "Conectando...". Ahora se trata igual que un timeout: se informa con
-// un mensaje entendible en vez de propagarse como excepción.
-const NETWORK_ERROR = 'No se pudo conectar. Revisá tu conexión e intentá de nuevo.'
-
-function withConnectionTimeout<T>(promise: PromiseLike<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('TIMEOUT')), CONNECTION_TIMEOUT_MS)
-    Promise.resolve(promise).then(
-      (value) => {
-        clearTimeout(timer)
-        resolve(value)
-      },
-      (err) => {
-        clearTimeout(timer)
-        reject(err)
-      },
-    )
-  })
+function destroyEntry(entry: SessionEntry): void {
+  if (entry.destroyed) return
+  closeLink(entry)
+  entry.destroyed = true
+  entry.timers.forEach((t) => clearTimeout(t))
+  entry.timers.clear()
+  if (entry.issueInterval) clearInterval(entry.issueInterval)
+  entry.issueInterval = null
+  if (entry.onVisibility) document.removeEventListener('visibilitychange', entry.onVisibility)
+  entry.onVisibility = null
+  entry.signaling?.close()
+  void entry.signalingReady.then((room) => room?.close())
+  if (registry.get(entry.sessionId) === entry) registry.delete(entry.sessionId)
 }
 
 // ---------------------------------------------------------------------
-// Sesión: creación, lectura, unión y cierre — todo vía RPC (nunca la
-// tabla directamente). host_token solo se guarda en memoria acá, nunca se
-// devuelve al remoto ni viaja en el QR.
+// HOST (teleprompter)
 // ---------------------------------------------------------------------
-const hostTokens = new Map<string, string>()
-
-// ---------------------------------------------------------------------
-// B.4 (reconexión del host): {sessionId, hostToken} sobrevive una recarga
-// completa de la pestaña (a diferencia de `hostTokens`, en memoria, que se
-// pierde) — así, si el teleprompter se recarga o se corta la red, no hace
-// falta que el remoto vuelva a escanear el QR. Solo estas tres cosas viajan
-// acá; el host_token NUNCA sale de este módulo hacia el remoto ni al QR,
-// exactamente igual que cuando vive en `hostTokens`.
-// ---------------------------------------------------------------------
-const HOST_SESSION_STORAGE_KEY = 'robress:hostRemoteSession'
-
-// Debe coincidir con el "now() + interval '2 hours'" fijo de
-// create_remote_session (ver supabase/remote_sessions.sql). No hay forma de
-// leer la expiración real sin otra llamada de red — replicarlo acá permite
-// descartar una sesión guardada obviamente vieja SIN gastarla.
-const SESSION_TTL_MS = 2 * 60 * 60 * 1000
+// {sessionId, título, remoto autorizado} sobrevive una recarga completa de
+// la pestaña: si el teleprompter se recarga, el remoto vuelve a conectarse
+// solo, sin escanear el QR de nuevo (B.4). Clave nueva (v1 LAN): una
+// sesión guardada por la versión anterior (Supabase) no sirve acá.
+const HOST_SESSION_STORAGE_KEY = 'robress:hostLanSession:v1'
+const LEGACY_HOST_SESSION_STORAGE_KEY = 'robress:hostRemoteSession'
+// Pasado este tiempo, una sesión guardada no se retoma: la próxima vez que
+// se toque "Control remoto" se genera un código nuevo.
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000
 
 interface StoredHostSession {
   sessionId: string
-  hostToken: string
   createdAt: number
+  title: string
+  remoteId: string | null
 }
 
-function saveHostSession(sessionId: string, hostToken: string): void {
+function saveHostSession(stored: StoredHostSession): void {
   try {
-    const stored: StoredHostSession = { sessionId, hostToken, createdAt: Date.now() }
     window.localStorage.setItem(HOST_SESSION_STORAGE_KEY, JSON.stringify(stored))
   } catch {
-    // localStorage puede no estar disponible (modo privado, permisos) — sin
-    // persistencia, una recarga simplemente vuelve a pedir "Control remoto"
-    // desde cero, como pasaba siempre antes de B.4.
+    // Sin persistencia: una recarga pide "Control remoto" desde cero.
   }
 }
 
 function readStoredHostSession(): StoredHostSession | null {
   try {
+    window.localStorage.removeItem(LEGACY_HOST_SESSION_STORAGE_KEY)
     const raw = window.localStorage.getItem(HOST_SESSION_STORAGE_KEY)
     if (!raw) return null
     const parsed = JSON.parse(raw) as Partial<StoredHostSession> | null
     if (
       parsed &&
       typeof parsed.sessionId === 'string' &&
-      typeof parsed.hostToken === 'string' &&
+      isValidSessionId(parsed.sessionId) &&
       typeof parsed.createdAt === 'number'
     ) {
-      return parsed as StoredHostSession
+      return {
+        sessionId: parsed.sessionId,
+        createdAt: parsed.createdAt,
+        title: typeof parsed.title === 'string' ? parsed.title : '',
+        remoteId: typeof parsed.remoteId === 'string' ? parsed.remoteId : null,
+      }
     }
     return null
   } catch {
@@ -717,167 +612,139 @@ function clearStoredHostSession(): void {
   try {
     window.localStorage.removeItem(HOST_SESSION_STORAGE_KEY)
   } catch {
-    // Nada que limpiar si ni siquiera se pudo leer/guardar.
+    // Nada que limpiar.
   }
 }
 
-// B.4: le avisa a un remoto que pueda seguir escuchando en el canal de una
-// sesión ya muerta (vencida o terminada) que se acabó — mismo evento
-// 'ended' que ya dispara endSession(), pero sin necesitar host_token: los
-// canales de Realtime son públicos (ver el comentario "LÍMITE CONOCIDO" al
-// principio de este archivo), así que emitir un broadcast no demuestra
-// nada que este remoto no pudiera confirmar igual leyendo la tabla. El
-// canal se suelta enseguida: el host no va a seguir usando esta sesión.
-async function notifyRemoteSessionIsDead(sessionId: string): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  try {
-    const entry = ensureChannel(client, sessionId)
-    await waitForSubscribed(entry)
-    await entry.channel.send({ type: 'broadcast', event: 'ended', payload: {} })
-  } finally {
-    releaseChannel(client, sessionId)
+function setAuthorizedRemote(entry: SessionEntry, remoteId: string): void {
+  if (entry.state.remoteUid === remoteId) return
+  update(entry, { remoteUid: remoteId, status: entry.state.status === 'ended' ? 'ended' : 'paired' })
+  const stored = readStoredHostSession()
+  if (stored?.sessionId === entry.sessionId) saveHostSession({ ...stored, remoteId })
+}
+
+function isRemoteCommand(value: unknown): value is RemoteCommand {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as RemoteCommand).type === 'string' &&
+    typeof (value as RemoteCommand).commandId === 'string' &&
+    typeof (value as RemoteCommand).senderId === 'string'
+  )
+}
+
+function handleHostSignal(entry: SessionEntry, message: SignalMessage): void {
+  if (message.t !== 'offer') return
+  const { from, conn, sdp } = message
+
+  // El mismo intento ya se respondió: el remoto vuelve a mandar su oferta
+  // mientras no ve la respuesta (pudo perderse en algún relay) — se
+  // re-publica la misma respuesta en vez de empezar de nuevo.
+  if (entry.link && entry.linkConn === conn) {
+    if (entry.lastAnswer?.conn === conn) publishSignal(entry, entry.lastAnswer.message)
+    return
   }
-}
 
-interface SessionRow {
-  id: string
-  script_title: string
-  created_at: string
-  expires_at: string
-  remote_client_id: string | null
-  ended_at: string | null
-}
-
-function isRowExpired(row: SessionRow): boolean {
-  return new Date(row.expires_at).getTime() < Date.now()
-}
-
-function rowToSession(row: SessionRow, remoteUidOverride?: string | null): RemoteSession {
-  const remoteUid = remoteUidOverride !== undefined ? remoteUidOverride : row.remote_client_id
-  return {
-    remoteUid,
-    // Se recalcula aparte contra Presence apenas se conoce (ver
-    // subscribeToSession) — acá arranca en false porque una lectura de la
-    // tabla no sabe nada de quién está conectado ahora mismo.
-    remoteConnected: false,
-    // B.4: arranca optimista (ver el comentario de RemoteSession.hostPresent)
-    // — subscribeToSession lo corrige contra Presence enseguida.
-    hostPresent: true,
-    // B.4: antes esto solo miraba ended_at — una sesión que expiró SOLA
-    // (nadie llamó a end_remote_session) seguía leyéndose "paired"/"waiting"
-    // para siempre. join_remote_session ya distinguía 'expired' aparte para
-    // el intento de unirse; acá se pliega al mismo 'ended' que ya entienden
-    // tanto el remoto (MESSAGES.ended) como resumeHostSession — una sesión
-    // vencida se comporta, para cualquiera que la lea después, igual que
-    // una cerrada a propósito.
-    status: row.ended_at || isRowExpired(row) ? 'ended' : remoteUid ? 'paired' : 'waiting',
-    scriptTitle: row.script_title,
-    command: null,
-    playback: null,
-    calibration: null,
-    scriptList: null,
-    notice: null,
+  // Un solo control a la vez: si ya hay OTRO conectado ahora mismo, se le
+  // avisa al nuevo que está ocupado. Si el anterior ya no está conectado
+  // (cambió de celular, borró datos), el nuevo toma su lugar.
+  const authorized = entry.state.remoteUid
+  if (authorized && authorized !== from && entry.link?.isOpen()) {
+    publishSignal(entry, { t: 'occupied', to: from, conn })
+    return
   }
-}
 
-// Anuncia presencia de host en el canal de una sesión — lo llaman
-// createSession (al crearla), resumeHostSession (al retomarla tras una
-// recarga) y announceHostPresence (cada vez que TeleprompterPage se
-// vuelve a montar con un hostSessionId ya existente: ver su comentario).
-// Llamarlo de más no hace daño — track() reemplaza el estado anterior de
-// ESTE cliente en el canal, nunca duplica nada.
-function trackHostPresence(client: NonNullable<ReturnType<typeof getSupabaseClient>>, sessionId: string): void {
-  const entry = ensureChannel(client, sessionId)
-  ensureWebrtcLink(entry, 'host')
-  waitForSubscribed(entry).then(() => {
-    entry.channel.track({ role: 'host' } satisfies PresencePayload)
+  closeLink(entry)
+  setAuthorizedRemote(entry, from)
+
+  const link = createPeerLink({
+    onLocalDescription: (answerSdp) => {
+      if (entry.link !== link) return
+      const answer: SignalMessage = { t: 'answer', to: from, conn, sdp: answerSdp, title: entry.state.scriptTitle }
+      entry.lastAnswer = { conn, message: answer }
+      publishSignal(entry, answer)
+    },
+    onOpen: () => {
+      if (entry.link !== link) return
+      update(entry, { remoteConnected: true, connectionIssue: null })
+      // Estado inicial para el remoto recién conectado: lista, calibración
+      // y reproducción, en ese orden (la lista es la más pesada).
+      for (const kind of ['scriptList', 'calibration', 'playback'] as const) {
+        const payload = entry.cachedPayloads[kind]
+        if (payload !== undefined) link.send(kind, payload)
+      }
+    },
+    onMessage: (kind, payload) => {
+      if (entry.link !== link || kind !== 'command' || !isRemoteCommand(payload)) return
+      update(entry, { command: payload })
+    },
+    onClose: (reason) => {
+      if (entry.link !== link) return
+      entry.link = null
+      entry.linkConn = null
+      update(entry, {
+        remoteConnected: false,
+        connectionIssue: reason === 'different-network' ? 'different-network' : entry.state.connectionIssue,
+      })
+    },
   })
+  entry.link = link
+  entry.linkConn = conn
+  void link.acceptOffer(sdp)
 }
 
-// B.4: TeleprompterPage se desmonta y remonta por completo al pasar por
-// /guiones o /ayuda (rutas hermanas — ver router.tsx), aunque hostSessionId
-// sobreviva en el store. subscribeToSession() por sí sola NO vuelve a
-// anunciar presencia de host (es la misma función que usa el REMOTO para
-// su propia suscripción, así que no puede asumir ningún rol) — sin este
-// aviso explícito, el canal se reconecta pero el remoto lo vería como
-// "host ausente" (hostPresent en false) para siempre después de un
-// cambio de guion o de visitar Ayuda, aunque la sesión siga perfectamente
-// viva. Se llama desde el efecto de suscripción de TeleprompterPage cada
-// vez que hostSessionId pasa a tener un valor.
+function ensureHostEntry(sessionId: string, title: string, remoteId: string | null): SessionEntry {
+  const existing = registry.get(sessionId)
+  if (existing && existing.role === 'host' && !existing.destroyed) return existing
+  if (existing) destroyEntry(existing)
+  const entry = createEntry(
+    sessionId,
+    'host',
+    initialState({
+      remoteUid: remoteId,
+      hostPresent: true,
+      status: remoteId ? 'paired' : 'waiting',
+      scriptTitle: title,
+    }),
+  )
+  registry.set(sessionId, entry)
+  startSignaling(entry, (message) => handleHostSignal(entry, message))
+  return entry
+}
+
+// B.4: TeleprompterPage lo llama cada vez que se monta con un hostSessionId
+// ya existente. La conexión vive en este módulo y sobrevive el desmontaje,
+// así que normalmente no hay nada que hacer; solo recrea la entrada si por
+// algún motivo no existe (p. ej. se cerró desde otro lado).
 export function announceHostPresence(sessionId: string): void {
-  const client = getSupabaseClient()
-  if (!client) return
-  trackHostPresence(client, sessionId)
+  if (registry.get(sessionId)?.role === 'host') return
+  const stored = readStoredHostSession()
+  const same = stored?.sessionId === sessionId
+  ensureHostEntry(sessionId, same ? stored.title : '', same ? stored.remoteId : null)
 }
 
 export async function createSession(scriptTitle: string): Promise<{ sessionId: string | null; error: string | null }> {
-  const client = getSupabaseClient()
-  if (!client) return { sessionId: null, error: 'El control remoto no está disponible en este momento.' }
-  if (isOffline()) return { sessionId: null, error: OFFLINE_ERROR }
-
-  let result: Awaited<ReturnType<typeof client.rpc>>
-  try {
-    result = await withConnectionTimeout(client.rpc('create_remote_session', { p_title: scriptTitle }))
-  } catch (err) {
-    if (err instanceof Error && err.message === 'TIMEOUT') return { sessionId: null, error: TIMEOUT_ERROR }
-    console.error('[remote] create_remote_session falló (red):', err)
-          return { sessionId: null, error: NETWORK_ERROR }
-  }
-  const { data, error } = result
-  if (error) {
-    console.error('[remote] create_remote_session falló:', error)
-    return { sessionId: null, error: error.message }
-  }
-  const row = Array.isArray(data) ? (data[0] as { id: string; host_token: string } | undefined) : undefined
-  if (!row) {
-    return { sessionId: null, error: 'El servidor no devolvió una sesión válida.' }
-  }
-
-  hostTokens.set(row.id, row.host_token)
-  saveHostSession(row.id, row.host_token)
-
-  // Anunciar presencia de host de inmediato, para que en cuanto el remoto
-  // se una, el sync de Presence ya tenga con quién cruzar datos.
-  trackHostPresence(client, row.id)
-
-  return { sessionId: row.id, error: null }
+  if (!isRemoteControlSupported()) return { sessionId: null, error: UNSUPPORTED_ERROR }
+  const sessionId = generateSessionId()
+  const title = scriptTitle.trim().slice(0, 200) || 'Sin título'
+  saveHostSession({ sessionId, createdAt: Date.now(), title, remoteId: null })
+  ensureHostEntry(sessionId, title, null)
+  return { sessionId, error: null }
 }
 
 export async function endSession(sessionId: string): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  const hostToken = hostTokens.get(sessionId)
-  if (hostToken) {
-    const { error } = await client.rpc('end_remote_session', { p_id: sessionId, p_host_token: hostToken })
-    if (error) console.error('[remote] end_remote_session falló:', error)
-    hostTokens.delete(sessionId)
-  }
-  // B.4: cerrar a propósito no debe dejar nada para "retomar" en el
-  // próximo montaje — solo se limpia si la sesión guardada es justo ESTA
-  // (nunca la de otra pestaña/sesión más nueva que ya la haya reemplazado).
   const stored = readStoredHostSession()
   if (stored?.sessionId === sessionId) clearStoredHostSession()
-  // Avisar en vivo al remoto conectado ahora mismo, sin esperar a que
-  // vuelva a consultar la sesión.
-  const entry = channelRegistry.get(sessionId)
-  if (entry) {
-    await waitForSubscribed(entry)
-    await entry.channel.send({ type: 'broadcast', event: 'ended', payload: {} })
-  }
-}
-
-export async function getSession(sessionId: string): Promise<RemoteSession | null> {
-  const client = getSupabaseClient()
-  if (!client) return null
-  const { data, error } = await client.rpc('get_remote_session', { p_id: sessionId })
-  if (error) {
-    console.error('[remote] get_remote_session falló:', error)
-    return null
-  }
-  const row = Array.isArray(data) ? (data[0] as SessionRow | undefined) : undefined
-  if (!row) return null
-  return rowToSession(row)
+  const entry = registry.get(sessionId)
+  if (!entry || entry.role !== 'host') return
+  // Avisar al remoto por los dos caminos (directo si está conectado, y por
+  // la señalización por si justo estaba reconectando) y recién después
+  // cerrar todo, dando un instante a que los mensajes salgan.
+  entry.link?.send('ended', {})
+  publishSignal(entry, { t: 'ended' })
+  update(entry, { status: 'ended', remoteConnected: false })
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  destroyEntry(entry)
 }
 
 export type ResumeHostSessionOutcome = 'resumed' | 'none' | 'dead'
@@ -887,181 +754,273 @@ export interface ResumeHostSessionResult {
   sessionId: string | null
 }
 
-// B.4: se llama UNA vez al montar TeleprompterPage — sin SQL nuevo, retoma
-// (si sigue viva) la sesión de host guardada en localStorage por
-// saveHostSession(), sin que el remoto tenga que hacer nada: mismo
-// sessionId, mismo canal, el host solo vuelve a trackear su propia
-// presencia. Devuelve:
-//   - 'resumed' + el sessionId: seguía viva — el llamador (TeleprompterPage)
-//     solo necesita setHostSessionId(sessionId), el resto de la pantalla
-//     (SettingsSheet, publishPlayback, etc.) ya sabe reaccionar a eso
-//     exactamente como si la sesión se acabara de crear.
-//   - 'dead': había algo guardado pero ya no sirve (expiró, terminó, o ya
-//     no existe) — se limpia el localStorage y, por si un remoto sigue
-//     escuchando en ese canal viejo, se le avisa (ver
-//     notifyRemoteSessionIsDead) para que muestre "Sesión finalizada" en
-//     vez de quedarse pensando que sigue conectado. La próxima vez que se
-//     pida Control remoto, se crea una sesión nueva limpia — no hace falta
-//     ningún paso extra acá para eso, ya es lo que hace
-//     handleRemoteControlClick cuando hostSessionId es null.
-//   - 'none': no había nada guardado, o no se pudo confirmar nada ahora
-//     mismo (sin red, sin cliente, error de servidor) — se deja el
-//     localStorage TAL CUAL (no se sabe si la sesión murió o no) para
-//     reintentar en el próximo montaje.
+// B.4: se llama una vez al montar TeleprompterPage. Retoma (sin red, todo
+// local) la sesión guardada por createSession, si no venció: mismo código,
+// así el remoto se reconecta solo.
 export async function resumeHostSession(): Promise<ResumeHostSessionResult> {
   const stored = readStoredHostSession()
   if (!stored) return { outcome: 'none', sessionId: null }
-
-  // Chequeo local, sin red: si ya pasaron las 2 horas no tiene sentido
-  // siquiera preguntarle al servidor (pedido explícito: "si pasó, no
-  // intentes retomar").
   if (Date.now() - stored.createdAt >= SESSION_TTL_MS) {
     clearStoredHostSession()
-    void notifyRemoteSessionIsDead(stored.sessionId)
     return { outcome: 'dead', sessionId: null }
   }
-
-  const client = getSupabaseClient()
-  if (!client || isOffline()) {
-    // No se puede confirmar nada ahora mismo — no es que la sesión haya
-    // muerto, es que ni siquiera se puede preguntar. Se deja tal cual.
-    return { outcome: 'none', sessionId: null }
-  }
-
-  let result: Awaited<ReturnType<typeof client.rpc>>
-  try {
-    result = await withConnectionTimeout(client.rpc('get_remote_session', { p_id: stored.sessionId }))
-  } catch {
-    // Timeout u otro error de transporte: mismo criterio que sin red.
-    return { outcome: 'none', sessionId: null }
-  }
-  const { data, error } = result
-  if (error) {
-    console.error('[remote] resumeHostSession: get_remote_session falló:', error)
-    return { outcome: 'none', sessionId: null }
-  }
-  const row = Array.isArray(data) ? (data[0] as SessionRow | undefined) : undefined
-  const isDead = !row || row.ended_at != null || isRowExpired(row)
-  if (isDead) {
-    clearStoredHostSession()
-    void notifyRemoteSessionIsDead(stored.sessionId)
-    return { outcome: 'dead', sessionId: null }
-  }
-
-  // Sigue viva: recuperar el host_token en memoria (se perdió al recargar
-  // — hostTokens es un Map en memoria, ver su comentario) y volver a
-  // anunciar presencia de host en el mismo canal. Un remoto que siga
-  // conectado recibe el sync de Presence solo, sin hacer nada de su lado.
-  hostTokens.set(stored.sessionId, stored.hostToken)
-  trackHostPresence(client, stored.sessionId)
-
+  if (!isRemoteControlSupported()) return { outcome: 'none', sessionId: null }
+  ensureHostEntry(stored.sessionId, stored.title, stored.remoteId)
   return { outcome: 'resumed', sessionId: stored.sessionId }
 }
 
-export function subscribeToSession(
-  sessionId: string,
-  callback: (session: RemoteSession | null) => void,
-): () => void {
-  const client = getSupabaseClient()
-  if (!client) {
-    callback(null)
-    return () => {}
-  }
+function sendHostPayload(sessionId: string, kind: HostCachedKind | 'notice', payload: unknown): void {
+  const entry = registry.get(sessionId)
+  if (!entry || entry.role !== 'host' || entry.destroyed) return
+  if (kind !== 'notice') entry.cachedPayloads[kind] = payload
+  entry.link?.send(kind, payload)
+}
 
-  let current: RemoteSession | null = null
-  let closed = false
+export async function publishPlayback(sessionId: string, playback: RemotePlayback): Promise<void> {
+  sendHostPayload(sessionId, 'playback', playback)
+}
 
-  function emit() {
-    if (!closed) callback(current)
-  }
+// F8.4 parte B — HOST → REMOTE: el snapshot de calibración vigente (lo que
+// el host efectivamente aplicó, nunca lo que el remoto pidió).
+export async function publishCalibration(sessionId: string, calibration: RemoteCalibration): Promise<void> {
+  sendHostPayload(sessionId, 'calibration', calibration)
+}
 
-  const entry = ensureChannel(client, sessionId)
+// B.3 — HOST → REMOTE: la lista de guiones para elegir, agrupada por carpeta.
+export async function publishScriptList(sessionId: string, list: RemoteScriptList): Promise<void> {
+  sendHostPayload(sessionId, 'scriptList', list)
+}
 
-  const onCommand = (command: RemoteCommand) => {
-    if (!current) return
-    current = { ...current, command }
-    emit()
-  }
-  const onPlayback = (playback: RemotePlayback) => {
-    if (!current) return
-    // B.1: scriptTitle solo viaja cuando el host ya sabe el título real del
-    // guion nuevo (ver el comentario en RemotePlayback) — si todavía no
-    // cargó, no se pisa el título vigente con undefined.
-    current = { ...current, playback, ...(playback.scriptTitle != null ? { scriptTitle: playback.scriptTitle } : {}) }
-    emit()
-  }
-  const onCalibration = (calibration: RemoteCalibration) => {
-    if (!current) return
-    current = { ...current, calibration }
-    emit()
-  }
-  const onScriptList = (scriptList: RemoteScriptList) => {
-    if (!current) return
-    current = { ...current, scriptList }
-    emit()
-  }
-  const onNotice = (notice: RemoteNotice) => {
-    if (!current) return
-    current = { ...current, notice }
-    emit()
-  }
-  const onEnded = () => {
-    if (!current) return
-    current = { ...current, status: 'ended' }
-    emit()
-  }
-  // remoteUid acá SIEMPRE viene confirmado por la tabla (ver
-  // scheduleRemoteUidRefresh) — Presence solo aporta remoteConnected y
-  // hostPresent.
-  const onRemoteState = ({ remoteUid, remoteConnected, hostPresent }: RemoteAuthState) => {
-    if (!current) return
-    current = {
-      ...current,
-      remoteUid,
-      remoteConnected,
-      hostPresent,
-      status: current.status === 'ended' ? 'ended' : remoteUid ? 'paired' : 'waiting',
+// B.2 — HOST → REMOTE: aviso puntual (p. ej. "ese guion ya no existe").
+export async function publishNotice(sessionId: string, message: string): Promise<void> {
+  const notice: RemoteNotice = { message, at: Date.now() }
+  sendHostPayload(sessionId, 'notice', notice)
+}
+
+// ---------------------------------------------------------------------
+// REMOTO (el celular que hace de control)
+// ---------------------------------------------------------------------
+// Cuánto se busca al teleprompter antes de mostrar "no se encontró" (se
+// sigue buscando igual: si aparece después, conecta solo).
+const NOT_FOUND_AFTER_MS = 12_000
+const NO_INTERNET_AFTER_MS = 6000
+// La oferta se vuelve a publicar mientras no llegue respuesta (el host
+// puede abrir la pantalla después, o un relay perder el mensaje), cada vez
+// más espaciado para no saturar los relays.
+const OFFER_REPUBLISH_DELAYS_MS = [2500, 3000, 4000, 6000, 8000, 10_000]
+// Cada tanto se descarta el intento sin respuesta y se arma uno nuevo, para
+// no quedar colgado de una negociación vieja.
+const OFFER_ROTATE_MS = 45_000
+const RETRY_AFTER_LOST_MS = 800
+const RETRY_AFTER_DIFFERENT_NETWORK_MS = 3000
+const RETRY_AFTER_OCCUPIED_MS = 5000
+const IDLE_REMOTE_CLEANUP_MS = 2000
+
+function evaluateRemoteIssue(entry: SessionEntry): void {
+  if (entry.destroyed || entry.state.status === 'ended' || entry.link?.isOpen()) return
+  const issue = entry.state.connectionIssue
+  if (issue === 'occupied' || issue === 'different-network') return
+  const waited = Date.now() - entry.searchStartedAt
+  let next: RemoteConnectionIssue | null = issue
+  if (entry.signalingStatus === 'offline' && waited >= NO_INTERNET_AFTER_MS) next = 'no-internet'
+  else if (waited >= NOT_FOUND_AFTER_MS) next = 'not-found'
+  else if (issue === 'no-internet' && entry.signalingStatus !== 'offline') next = null
+  if (next !== issue) update(entry, { connectionIssue: next })
+}
+
+function scheduleOfferRepublish(entry: SessionEntry): void {
+  entry.offerTimer = clearLater(entry, entry.offerTimer)
+  const delays = OFFER_REPUBLISH_DELAYS_MS
+  const delay = delays[Math.min(entry.offerRepublishCount, delays.length - 1)]
+  entry.offerTimer = later(
+    entry,
+    () => {
+      entry.offerTimer = null
+      if (!entry.link || entry.link.hasRemoteDescription() || !entry.offerMessage) return
+      entry.offerRepublishCount += 1
+      publishSignal(entry, entry.offerMessage)
+      scheduleOfferRepublish(entry)
+    },
+    delay,
+  )
+}
+
+function scheduleAttempt(entry: SessionEntry, delayMs: number): void {
+  entry.attemptTimer = clearLater(entry, entry.attemptTimer)
+  entry.attemptTimer = later(
+    entry,
+    () => {
+      entry.attemptTimer = null
+      startAttempt(entry)
+    },
+    delayMs,
+  )
+}
+
+function handleRemoteEnded(entry: SessionEntry): void {
+  update(entry, { status: 'ended', hostPresent: false, remoteConnected: false, connectionIssue: null })
+  closeLink(entry)
+  entry.timers.forEach((t) => clearTimeout(t))
+  entry.timers.clear()
+  if (entry.issueInterval) clearInterval(entry.issueInterval)
+  entry.issueInterval = null
+  entry.signaling?.close()
+}
+
+function handleRemoteWire(entry: SessionEntry, kind: RemoteWireEvent, payload: unknown): void {
+  switch (kind) {
+    case 'playback': {
+      const playback = payload as RemotePlayback
+      // B.1: scriptTitle solo viaja cuando el host ya sabe el título real
+      // del guion nuevo — si todavía no cargó, no se pisa el vigente.
+      update(entry, {
+        playback,
+        ...(typeof playback?.scriptTitle === 'string' ? { scriptTitle: playback.scriptTitle } : {}),
+      })
+      return
     }
-    emit()
-  }
-
-  entry.commandListeners.add(onCommand)
-  entry.playbackListeners.add(onPlayback)
-  entry.calibrationListeners.add(onCalibration)
-  entry.scriptListListeners.add(onScriptList)
-  entry.noticeListeners.add(onNotice)
-  entry.endedListeners.add(onEnded)
-  entry.remoteStateListeners.add(onRemoteState)
-
-  // Estado inicial desde la base (título, si ya hay un remoto registrado,
-  // si ya terminó) — a partir de acá, los cambios de remoteUid siguen
-  // saliendo de la tabla (vía scheduleRemoteUidRefresh, disparado por
-  // Presence), nunca de Presence directamente.
-  getSession(sessionId).then((initial) => {
-    if (closed) return
-    current = initial
-    entry.confirmedRemoteUid = initial?.remoteUid ?? null
-    if (current) {
-      current.remoteConnected = isRemotePresent(entry.channel, entry.confirmedRemoteUid)
-      current.hostPresent = isHostPresent(entry.channel)
-    }
-    emit()
-  })
-
-  return () => {
-    closed = true
-    entry.commandListeners.delete(onCommand)
-    entry.playbackListeners.delete(onPlayback)
-    entry.calibrationListeners.delete(onCalibration)
-    entry.scriptListListeners.delete(onScriptList)
-    entry.noticeListeners.delete(onNotice)
-    entry.endedListeners.delete(onEnded)
-    entry.remoteStateListeners.delete(onRemoteState)
-    releaseChannel(client, sessionId)
+    case 'calibration':
+      update(entry, { calibration: payload as RemoteCalibration })
+      return
+    case 'scriptList':
+      update(entry, { scriptList: payload as RemoteScriptList })
+      return
+    case 'notice':
+      update(entry, { notice: payload as RemoteNotice })
+      return
+    case 'ended':
+      handleRemoteEnded(entry)
+      return
+    case 'command':
+      return // el remoto nunca recibe comandos
   }
 }
 
-export type JoinSessionOutcome = 'joined' | 'not-found' | 'ended' | 'expired' | 'occupied' | 'error'
+function startAttempt(entry: SessionEntry): void {
+  if (entry.destroyed || entry.state.status === 'ended') return
+  if (entry.link?.isOpen()) return
+  entry.attemptTimer = clearLater(entry, entry.attemptTimer)
+  entry.offerTimer = clearLater(entry, entry.offerTimer)
+  entry.rotateTimer = clearLater(entry, entry.rotateTimer)
+  closeLink(entry)
+
+  const conn = generateRandomId()
+  entry.offerMessage = null
+  entry.offerRepublishCount = 0
+
+  const link = createPeerLink({
+    onLocalDescription: (sdp) => {
+      if (entry.link !== link) return
+      entry.offerMessage = { t: 'offer', from: entry.clientId, conn, sdp }
+      publishSignal(entry, entry.offerMessage)
+      scheduleOfferRepublish(entry)
+    },
+    onOpen: () => {
+      if (entry.link !== link) return
+      entry.offerTimer = clearLater(entry, entry.offerTimer)
+      entry.rotateTimer = clearLater(entry, entry.rotateTimer)
+      update(entry, { hostPresent: true, remoteConnected: true, status: 'paired', connectionIssue: null })
+    },
+    onMessage: (kind, payload) => {
+      if (entry.link !== link) return
+      handleRemoteWire(entry, kind, payload)
+    },
+    onClose: (reason) => {
+      if (entry.link !== link) return
+      entry.link = null
+      entry.linkConn = null
+      entry.offerTimer = clearLater(entry, entry.offerTimer)
+      entry.rotateTimer = clearLater(entry, entry.rotateTimer)
+      const wasConnected = entry.state.hostPresent
+      if (wasConnected) entry.searchStartedAt = Date.now()
+      update(entry, {
+        hostPresent: false,
+        remoteConnected: false,
+        connectionIssue: reason === 'different-network' ? 'different-network' : entry.state.connectionIssue,
+      })
+      if (entry.state.status !== 'ended') {
+        scheduleAttempt(entry, reason === 'different-network' ? RETRY_AFTER_DIFFERENT_NETWORK_MS : RETRY_AFTER_LOST_MS)
+      }
+    },
+  })
+  entry.link = link
+  entry.linkConn = conn
+  void link.startAsOfferer()
+
+  entry.rotateTimer = later(
+    entry,
+    () => {
+      entry.rotateTimer = null
+      if (entry.link === link && !link.hasRemoteDescription()) startAttempt(entry)
+    },
+    OFFER_ROTATE_MS,
+  )
+}
+
+function handleRemoteSignal(entry: SessionEntry, message: SignalMessage): void {
+  if (entry.state.status === 'ended') return
+  if (message.t === 'ended') {
+    handleRemoteEnded(entry)
+    return
+  }
+  if (message.t === 'answer') {
+    if (message.to !== entry.clientId || message.conn !== entry.linkConn || !entry.link) return
+    entry.offerTimer = clearLater(entry, entry.offerTimer)
+    // El teleprompter apareció: "no encontrado"/"ocupado" ya no aplican.
+    // "Otra red" se mantiene hasta que la conexión abra de verdad.
+    const issue = entry.state.connectionIssue
+    update(entry, {
+      connectionIssue: issue === 'different-network' ? issue : null,
+      ...(message.title && !entry.state.scriptTitle ? { scriptTitle: message.title } : {}),
+    })
+    void entry.link.acceptAnswer(message.sdp)
+    return
+  }
+  if (message.t === 'occupied') {
+    if (message.to !== entry.clientId || message.conn !== entry.linkConn) return
+    closeLink(entry)
+    entry.offerTimer = clearLater(entry, entry.offerTimer)
+    update(entry, { connectionIssue: 'occupied' })
+    scheduleAttempt(entry, RETRY_AFTER_OCCUPIED_MS)
+  }
+}
+
+function ensureRemoteEntry(sessionId: string): SessionEntry {
+  const existing = registry.get(sessionId)
+  if (existing && existing.role === 'remote' && !existing.destroyed && existing.state.status !== 'ended') {
+    return existing
+  }
+  if (existing) destroyEntry(existing)
+  const entry = createEntry(sessionId, 'remote', initialState({ remoteUid: getRemoteClientId() }))
+  registry.set(sessionId, entry)
+  startSignaling(entry, (message) => handleRemoteSignal(entry, message))
+  entry.issueInterval = setInterval(() => evaluateRemoteIssue(entry), 1000)
+  // Al volver a la pantalla (el celular se había bloqueado), reintentar ya
+  // mismo en vez de esperar al próximo ciclo.
+  entry.onVisibility = () => {
+    if (document.visibilityState !== 'visible' || entry.destroyed) return
+    entry.signaling?.wake()
+    if (!entry.link?.isOpen() && entry.state.status !== 'ended') startAttempt(entry)
+  }
+  document.addEventListener('visibilitychange', entry.onVisibility)
+  startAttempt(entry)
+  return entry
+}
+
+function scheduleIdleRemoteCleanup(entry: SessionEntry): void {
+  if (entry.role !== 'remote') return
+  entry.idleCleanupTimer = clearLater(entry, entry.idleCleanupTimer)
+  entry.idleCleanupTimer = later(
+    entry,
+    () => {
+      entry.idleCleanupTimer = null
+      if (entry.listeners.size === 0) destroyEntry(entry)
+    },
+    IDLE_REMOTE_CLEANUP_MS,
+  )
+}
+
+export type JoinSessionOutcome = 'joined' | 'not-found' | 'error'
 
 export interface JoinSessionResult {
   outcome: JoinSessionOutcome
@@ -1069,152 +1028,71 @@ export interface JoinSessionResult {
   errorMessage?: string
 }
 
-// Intenta unirse como el remoto de una sesión. join_remote_session hace un
-// UPDATE atómico del lado del servidor (WHERE remote_client_id IS NULL OR
-// remote_client_id = p_client_id) — Postgres garantiza que si dos remotos
-// lo intentan casi al mismo tiempo, solo uno gana, sin condición de
-// carrera posible.
+// Empieza a buscar al teleprompter de esta sesión en la red local. Vuelve
+// enseguida: el resultado real (conectado, otra red, ocupado...) llega
+// después por subscribeToSession.
 export async function joinSessionAsRemote(sessionId: string): Promise<JoinSessionResult> {
-  const client = getSupabaseClient()
-  if (!client) {
-    return { outcome: 'error', session: null, errorMessage: 'El control remoto no está disponible en este momento.' }
-  }
-  if (isOffline()) {
-    return { outcome: 'error', session: null, errorMessage: OFFLINE_ERROR }
-  }
+  if (!isRemoteControlSupported()) return { outcome: 'error', session: null, errorMessage: UNSUPPORTED_ERROR }
+  if (!isValidSessionId(sessionId)) return { outcome: 'not-found', session: null }
+  const entry = ensureRemoteEntry(sessionId)
+  // Si nadie se suscribe enseguida (la página se desmontó a mitad de
+  // camino), se limpia sola.
+  if (entry.listeners.size === 0) scheduleIdleRemoteCleanup(entry)
+  return { outcome: 'joined', session: entry.state }
+}
 
-  const clientId = getRemoteClientId()
-  let result: Awaited<ReturnType<typeof client.rpc>>
-  try {
-    result = await withConnectionTimeout(client.rpc('join_remote_session', { p_id: sessionId, p_client_id: clientId }))
-  } catch (err) {
-    if (err instanceof Error && err.message === 'TIMEOUT') {
-      return { outcome: 'error', session: null, errorMessage: TIMEOUT_ERROR }
-    }
-    console.error('[remote] join_remote_session falló (red):', err)
-          return { outcome: 'error', session: null, errorMessage: NETWORK_ERROR }
+export function subscribeToSession(
+  sessionId: string,
+  callback: (session: RemoteSession | null) => void,
+): () => void {
+  const entry = registry.get(sessionId)
+  if (!entry || entry.destroyed) {
+    callback(null)
+    return () => {}
   }
-  const { data, error } = result
-  if (error) {
-    console.error('[remote] join_remote_session falló:', error)
-    return { outcome: 'error', session: null, errorMessage: error.message }
+  entry.listeners.add(callback)
+  entry.idleCleanupTimer = clearLater(entry, entry.idleCleanupTimer)
+  callback(entry.state)
+  return () => {
+    entry.listeners.delete(callback)
+    if (entry.role === 'remote' && entry.listeners.size === 0) scheduleIdleRemoteCleanup(entry)
   }
-  const row = Array.isArray(data) ? (data[0] as SessionRow | undefined) : undefined
-  if (!row) return { outcome: 'not-found', session: null }
-  if (row.ended_at) return { outcome: 'ended', session: null }
-  if (new Date(row.expires_at).getTime() < Date.now()) return { outcome: 'expired', session: null }
-  if (row.remote_client_id !== clientId) return { outcome: 'occupied', session: null }
-
-  const entry = ensureChannel(client, sessionId)
-  ensureWebrtcLink(entry, 'remote')
-  waitForSubscribed(entry).then(() => {
-    entry.channel.track({ role: 'remote', clientId } satisfies PresencePayload)
-  })
-
-  return { outcome: 'joined', session: rowToSession(row, clientId) }
 }
 
 // ---------------------------------------------------------------------
-// Comandos (remoto→host) y playback (host→remoto) — siempre Broadcast,
-// nunca la tabla.
+// Comandos (remoto → host), siempre por la conexión directa. Si en este
+// momento no está abierta, el comando se descarta (la pantalla del remoto
+// ya deshabilita los controles mientras no hay conexión).
 // ---------------------------------------------------------------------
+function sendRemoteCommand(sessionId: string, command: RemoteCommand): void {
+  const entry = registry.get(sessionId)
+  if (!entry || entry.role !== 'remote') return
+  entry.link?.send('command', command)
+}
+
 export async function sendCommand(sessionId: string, type: RemoteCommandType, value?: number): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  const entry = ensureChannel(client, sessionId)
-  await waitForSubscribed(entry)
-  const command: RemoteCommand = {
+  sendRemoteCommand(sessionId, {
     type,
     commandId: generateRandomId(),
     issuedAt: Date.now(),
     senderId: getRemoteClientId(),
     ...(value !== undefined ? { value } : {}),
-  }
-  await sendWireEvent(entry, 'command', command)
-}
-
-export async function publishPlayback(sessionId: string, playback: RemotePlayback): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  const entry = ensureChannel(client, sessionId)
-  await waitForSubscribed(entry)
-  await sendWireEvent(entry, 'playback', playback)
+  })
 }
 
 // F8.4 parte B — REMOTE → HOST: pide cambiar un ajuste de calibración en
-// vivo. Construye el RemoteCommand directamente (en vez de reutilizar
-// sendCommand) porque su forma es distinta (param + value, no solo type +
-// value) — el host lo valida entero con validateCalibrationCommand antes
-// de aplicar nada.
+// vivo. El host lo valida entero con validateCalibrationCommand.
 export async function sendCalibrationCommand(
   sessionId: string,
   param: CalibrationParam,
   value: number | MirrorMode | TextAlign,
 ): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  const entry = ensureChannel(client, sessionId)
-  await waitForSubscribed(entry)
-  const command: RemoteCommand = {
+  sendRemoteCommand(sessionId, {
     type: 'setCalibration',
     commandId: generateRandomId(),
     issuedAt: Date.now(),
     senderId: getRemoteClientId(),
     param,
     value,
-  }
-  await sendWireEvent(entry, 'command', command)
-}
-
-// F8.4 parte B — HOST → REMOTE: publica el snapshot de calibración vigente
-// (nunca lo que el remoto pidió, sino lo que el host efectivamente
-// aplicó) para que el panel del remoto refleje el valor real.
-export async function publishCalibration(sessionId: string, calibration: RemoteCalibration): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  const entry = ensureChannel(client, sessionId)
-  await waitForSubscribed(entry)
-  await sendWireEvent(entry, 'calibration', calibration)
-}
-
-// B.3 — HOST → REMOTE: la lista de guiones para elegir, agrupada por
-// carpeta. Se publica al conectarse el remoto y cada vez que cambia
-// (crear/borrar/mover un guion, o renombrar una carpeta) — ver el efecto
-// dedicado en TeleprompterPage.tsx que arma esta lista a partir de
-// scriptsStore.
-export async function publishScriptList(sessionId: string, list: RemoteScriptList): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  const entry = ensureChannel(client, sessionId)
-  await waitForSubscribed(entry)
-  await sendWireEvent(entry, 'scriptList', list)
-}
-
-// B.2 — HOST → REMOTE: aviso puntual (p. ej. "ese guion ya no existe" si
-// 'loadScript' pidió un id que se borró justo antes de que el comando
-// llegara) — nunca rompe la sesión, solo informa.
-export async function publishNotice(sessionId: string, message: string): Promise<void> {
-  const client = getSupabaseClient()
-  if (!client) return
-  const entry = ensureChannel(client, sessionId)
-  await waitForSubscribed(entry)
-  const notice: RemoteNotice = { message, at: Date.now() }
-  await sendWireEvent(entry, 'notice', notice)
-}
-
-// `SUBSCRIBED` en el estado del canal es el equivalente, por sesión, a lo
-// que era `.info/connected` en Firebase (que era global). Se usa en
-// RemoteControlPage para mostrar "Conexión perdida" sin tratarlo como si
-// el host hubiera cerrado la sesión.
-export function subscribeToConnectivity(sessionId: string, callback: (connected: boolean) => void): () => void {
-  const client = getSupabaseClient()
-  if (!client) {
-    callback(false)
-    return () => {}
-  }
-  const entry = ensureChannel(client, sessionId)
-  const fn = (status: string) => callback(status === 'SUBSCRIBED')
-  entry.statusListeners.add(fn)
-  fn(entry.lastStatus)
-  return () => entry.statusListeners.delete(fn)
+  })
 }

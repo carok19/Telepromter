@@ -2,7 +2,8 @@
 // TeleprompterPage al crear una sesión. Muestra el QR y el enlace para que
 // otro celular se una desde /remote/:sessionId, y refleja en vivo si ya se
 // conectó un remoto (vía el snapshot de sesión que le pasa TeleprompterPage,
-// suscripto por separado).
+// suscripto por separado). La conexión es solo por la red local: el QR no
+// sirve desde otra red (ver remoteSession.ts).
 import { useState } from 'react'
 import QRCode from 'react-qr-code'
 import { useLocation, useNavigate } from 'react-router-dom'
@@ -35,10 +36,10 @@ export function PairingModal({ sessionId, session, joinUrl, onClose }: PairingMo
   }
 
   const isEnded = session?.status === 'ended'
-  // remoteConnected exige que el clientId trackeado en Presence coincida
-  // con el remoteUid confirmado por la tabla — no alcanza con que la tabla
-  // diga que hay un remoto emparejado (ver remoteSession.ts).
+  // remoteConnected = la conexión directa por la red local está abierta
+  // ahora mismo (ver remoteSession.ts).
   const isConnected = !isEnded && session?.remoteConnected === true
+  const triedFromOtherNetwork = !isConnected && session?.connectionIssue === 'different-network'
 
   const statusLabel = !session
     ? 'Creando sesión…'
@@ -46,7 +47,9 @@ export function PairingModal({ sessionId, session, joinUrl, onClose }: PairingMo
       ? 'Sesión cerrada'
       : isConnected
         ? 'Remoto conectado'
-        : 'Esperando conexión…'
+        : triedFromOtherNetwork
+          ? 'Un celular intentó conectarse desde otra red. Tiene que estar en esta misma WiFi.'
+          : 'Esperando conexión…'
 
   return (
     <ModalPortal backdropClassName="bg-black/70">
@@ -70,6 +73,9 @@ export function PairingModal({ sessionId, session, joinUrl, onClose }: PairingMo
         </div>
         <p className="mt-2 text-sm text-gray-400">
           Escaneá este código QR desde otro celular para controlar este Teleprompter.
+        </p>
+        <p className="mt-2 text-sm font-medium text-gray-200">
+          Los dos celulares tienen que estar conectados a la misma red WiFi.
         </p>
 
         <div className="mx-auto mt-4 w-fit rounded-lg bg-white p-4">

@@ -1,12 +1,12 @@
 /// <reference types="vite/client" />
 /// <reference types="vite-plugin-pwa/react" />
 
-// Variables de entorno del control remoto (F8), sobre Supabase. Ambas
-// opcionales: `src/services/supabase.ts` ya trae valores públicos por
-// defecto embebidos en el código si faltan.
+// Variable de entorno opcional del control remoto: reemplaza la lista de
+// relays de señalización por defecto (ver src/services/remoteSignaling.ts).
+// Lista separada por comas de URLs wss://. Sin definirla, el control remoto
+// funciona igual con los relays que trae el código.
 interface ImportMetaEnv {
-  readonly VITE_SUPABASE_URL?: string
-  readonly VITE_SUPABASE_PUBLISHABLE_KEY?: string
+  readonly VITE_REMOTE_SIGNALING_RELAYS?: string
 }
 
 interface ImportMeta {

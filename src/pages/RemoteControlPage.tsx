@@ -1,5 +1,6 @@
-// Control remoto funcional (F8.3, sobre Supabase Realtime desde F8-Supabase;
-// F8.4 parte A agrega velocidad y avanzar/retroceder): /remote/:sessionId.
+// Control remoto funcional (F8.3; F8.4 parte A agrega velocidad y
+// avanzar/retroceder): /remote/:sessionId. Se conecta directo con el
+// teleprompter por la red local (misma WiFi) — ver remoteSession.ts.
 // Envía comandos discretos al host y muestra el snapshot de reproducción
 // que el host publica — nunca mueve nada por sí mismo, nunca asume que un
 // comando llegó solo porque se tocó el botón.
@@ -31,8 +32,10 @@ import {
   MAX_REMOTE_WPM,
   MIN_REMOTE_WPM,
   type CalibrationParam,
+  type RemoteConnectionIssue,
   type RemoteSession,
 } from '../services/remoteSession'
+import { useWakeLock } from '../hooks/useWakeLock'
 import { useRemoteStore } from '../stores/remoteStore'
 import { CONSOLE_SURFACE, FONT_CONSOLE } from '../styles/consoleTokens'
 import { ACCENT_BG, ACCENT_BG_HOVER, ACCENT_SOFT_BG, ACCENT_TEXT, FONT_DISPLAY, ON_ACCENT } from '../styles/tokens'
@@ -41,16 +44,27 @@ import { ACCENT_BG, ACCENT_BG_HOVER, ACCENT_SOFT_BG, ACCENT_TEXT, FONT_DISPLAY, 
 // grande de Play/Pausa — mismo criterio que el FAB de la Biblioteca.
 const PLAY_BUTTON_GLOW = 'shadow-[0_0_0_6px_rgba(242,169,59,0.15)]'
 
-type ConnectionState = 'connecting' | 'connected' | 'not-found' | 'expired' | 'occupied' | 'ended' | 'error'
+type ConnectionState = 'connecting' | 'connected' | 'not-found' | 'ended' | 'error'
 
 const MESSAGES: Record<ConnectionState, string> = {
-  connecting: 'Conectando...',
+  connecting: 'Buscando el teleprompter en tu red…',
   connected: 'Conectado',
-  'not-found': 'Sesión no encontrada.',
-  expired: 'Sesión expirada.',
-  occupied: 'Esta sesión ya tiene un control remoto conectado.',
+  'not-found': 'Código de sesión inválido.',
   ended: 'Sesión finalizada.',
   error: 'No se pudo conectar.',
+}
+
+// Mientras todavía no se conectó (o se está reconectando), por qué —
+// ver RemoteConnectionIssue en remoteSession.ts. Se sigue intentando solo
+// en segundo plano: si el problema se resuelve, conecta sin tocar nada.
+const ISSUE_MESSAGES: Record<RemoteConnectionIssue, string> = {
+  'not-found':
+    'No se encuentra el teleprompter. Revisá que esté abierto mostrando el código QR y que los dos celulares estén en la misma red WiFi.',
+  'different-network':
+    'El teleprompter está en otra red. Conectá los dos celulares a la misma red WiFi (los datos móviles no sirven).',
+  occupied: 'Este teleprompter ya tiene otro control remoto conectado.',
+  'no-internet':
+    'Sin internet: hace falta conexión solo para el primer contacto entre los dos celulares. Revisá la WiFi.',
 }
 
 const STATUS_LABELS: Record<string, string> = {
@@ -393,15 +407,15 @@ export function RemoteControlPage() {
   const ensureAuth = useRemoteStore((s) => s.ensureAuth)
   const joinSession = useRemoteStore((s) => s.joinSession)
   const subscribeSession = useRemoteStore((s) => s.subscribeSession)
-  const subscribeConnectivity = useRemoteStore((s) => s.subscribeConnectivity)
   const sendCommand = useRemoteStore((s) => s.sendCommand)
   const sendCalibrationCommandAction = useRemoteStore((s) => s.sendCalibrationCommand)
   const setActiveRemoteSession = useRemoteStore((s) => s.setActiveSession)
 
   const [state, setState] = useState<ConnectionState>(() => (configured ? 'connecting' : 'error'))
   const [session, setSession] = useState<RemoteSession | null>(null)
-  const [online, setOnline] = useState(true)
-  const [errorDetail, setErrorDetail] = useState<string | null>(null)
+  const [errorDetail, setErrorDetail] = useState<string | null>(() =>
+    configured ? null : 'Este navegador no permite el control remoto.',
+  )
   const sendingRef = useRef(false)
 
   // Velocidad: mientras se mantiene presionado ±, se muestra un valor local
@@ -452,11 +466,15 @@ export function RemoteControlPage() {
         return
       }
       setSession(result.session)
-      setState('connected')
       unsubscribeSession = subscribeSession(sessionId!, (updated) => {
         if (cancelled) return
         setSession(updated)
         if (updated?.status === 'ended') setState('ended')
+        // Pasa a "conectado" recién cuando la conexión directa por la red
+        // local abrió de verdad — no antes. Una vez conectado, una caída
+        // momentánea se muestra como "Reconectando…" (hostPresent), sin
+        // volver a la pantalla de búsqueda.
+        else if (updated?.hostPresent) setState('connected')
       })
     }
 
@@ -467,13 +485,11 @@ export function RemoteControlPage() {
     }
   }, [sessionId, configured, ensureAuth, joinSession, subscribeSession])
 
-  // Conectividad de ESTE cliente con el canal de la sesión — independiente
-  // del estado de la sesión en sí. Permite avisar "Conexión perdida" sin
-  // desmontar la página ni tratarlo como si el host hubiera cerrado sesión.
-  useEffect(() => {
-    if (!configured || !sessionId) return
-    return subscribeConnectivity(sessionId, setOnline)
-  }, [configured, sessionId, subscribeConnectivity])
+  // Que este celular no apague la pantalla mientras se usa como control:
+  // si se bloquea, el navegador corta la conexión directa con el
+  // teleprompter (se recupera sola al volver, pero mientras tanto no
+  // controla nada).
+  useWakeLock(true)
 
   // Limpiar el timer de "volver a mostrar el valor del host" al desmontar
   // — evita un setState en un componente ya desmontado.
@@ -495,9 +511,8 @@ export function RemoteControlPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session?.notice?.at])
 
-  // B.4: hostPresent llega de Presence (ver remoteSession.ts) — arranca
-  // optimista en `true` (mismo criterio del lado del servicio), así que acá
-  // solo hace falta reaccionar cuando de verdad se apaga. Mientras esté
+  // B.4: hostPresent = conexión directa abierta (ver remoteSession.ts) —
+  // acá solo importa una vez conectado, cuando se apaga. Mientras esté
   // apagado, se mide desde cuándo (con un ref: no hace falta re-renderizar
   // por eso) y, pasado HOST_RECONNECT_GRACE_MS sin volver, se cambia el
   // mensaje a uno más firme — la suscripción sigue viva igual, así que si
@@ -676,7 +691,7 @@ export function RemoteControlPage() {
   const isPlaying = engineStatus === 'playing'
   // B.4: con el host ausente (recarga, se cortó su red) mandar un comando
   // no sirve de nada — nadie del otro lado lo va a leer todavía.
-  const controlsDisabled = state !== 'connected' || !online || !hostPresent
+  const controlsDisabled = state !== 'connected' || !hostPresent
   const shownWpm = displayWpm ?? playback?.wpm ?? DEFAULT_WPM
   // Mientras se arrastra, la barra y el porcentaje reflejan el valor
   // optimista local (a dónde va a caer si se suelta ahora); en cuanto se
@@ -712,26 +727,20 @@ export function RemoteControlPage() {
     setPendingScriptId(null)
   }
 
-  // Rediseño visual: mismo texto/condición que antes (MESSAGES, online,
-  // errorDetail) — solo se extrae acá para poder mostrarlo tanto en la
-  // cabecera compacta como, si hiciera falta, en el panel de espera de más
-  // abajo, sin repetir la lógica dos veces.
-  // B.4: hostPresent se suma acá a propósito — antes esto solo miraba la
-  // conexión DEL REMOTO consigo mismo (`online`), así que si el teleprompter
-  // se recargaba o perdía la red, este remoto seguía mostrando "Conectado"
-  // sin que hubiera nadie del otro lado. Ahora, mientras el host esté
-  // ausente, se ve claro que se está reconectando (o que ya se dio por
-  // vencido) en vez de mentir "Conectado".
-  const isReallyOnline = state === 'connected' && online && hostPresent
+  // Texto de estado para la cabecera y el panel de espera. Mientras el host
+  // esté ausente (recargó, se bloqueó, salió de la WiFi), se ve claro que
+  // se está reconectando (o que ya se dio por vencido) en vez de mentir
+  // "Conectado".
+  const isReallyOnline = state === 'connected' && hostPresent
+  const issue = session?.connectionIssue ?? null
+  const issueMessage = issue && !isReallyOnline && state !== 'ended' ? ISSUE_MESSAGES[issue] : null
   const statusLabel =
     state === 'connected'
-      ? !online
-        ? 'Conectado (sin conexión)'
-        : !hostPresent
-          ? hostGaveUp
-            ? 'Teleprompter no disponible'
-            : 'Reconectando con el teleprompter…'
-          : 'Conectado'
+      ? !hostPresent
+        ? hostGaveUp
+          ? 'Teleprompter no disponible'
+          : 'Reconectando con el teleprompter…'
+        : 'Conectado'
       : state === 'error' && errorDetail
         ? `${MESSAGES[state]} ${errorDetail}`
         : MESSAGES[state]
@@ -740,10 +749,9 @@ export function RemoteControlPage() {
 
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-sm flex-col gap-3 bg-[#0b0c10] px-4 py-4 text-gray-100">
-      {/* 1. CABECERA — compacta, con el estado de conexión REAL (misma
-          lógica de siempre: state/online/errorDetail), nunca un valor
-          ficticio. El ícono de la derecha es puramente indicativo (refleja
-          `online`), no agrega ninguna acción nueva. */}
+      {/* 1. CABECERA — compacta, con el estado de conexión REAL
+          (state/hostPresent/errorDetail), nunca un valor ficticio. El ícono
+          de la derecha es puramente indicativo, no agrega ninguna acción. */}
       <header className={`flex items-center justify-between gap-3 rounded-xl ${CONSOLE_SURFACE} px-3 py-2.5`}>
         <div className="flex items-center gap-2.5">
           <img src={logo} alt="" width={36} height={36} className="rounded-lg" />
@@ -768,9 +776,9 @@ export function RemoteControlPage() {
         </span>
       </header>
 
-      {state === 'connected' && !online && (
+      {state === 'connected' && issueMessage && (
         <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-300">
-          Conexión perdida. Intentando reconectar…
+          {issueMessage}
         </p>
       )}
 
@@ -786,6 +794,11 @@ export function RemoteControlPage() {
       {state !== 'connected' && (
         <div className={`flex flex-1 flex-col items-center justify-center gap-2 rounded-xl ${CONSOLE_SURFACE} px-6 py-16 text-center`}>
           <span className={`text-sm font-medium ${statusColorClass}`}>{statusLabel}</span>
+          {state === 'connecting' && (
+            <p className={`mt-2 max-w-xs text-sm ${issueMessage ? 'text-amber-300' : 'text-gray-400'}`}>
+              {issueMessage ?? 'Los dos celulares tienen que estar en la misma red WiFi.'}
+            </p>
+          )}
         </div>
       )}
 

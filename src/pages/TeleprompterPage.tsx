@@ -397,7 +397,6 @@ function TeleprompterSession({
   const publishRemotePlayback = useRemoteStore((s) => s.publishPlayback)
   const publishCalibration = useRemoteStore((s) => s.publishCalibration)
   const publishNotice = useRemoteStore((s) => s.publishNotice)
-  const refreshRemoteUid = useRemoteStore((s) => s.refreshRemoteUid)
   const [settingsPanelOpen, setSettingsPanelOpen] = useState(false)
   const [showSaveAsNewProfileDialog, setShowSaveAsNewProfileDialog] = useState(false)
   // Mientras se arrastra un slider de la hoja de Ajustes (SettingsSheet), el
@@ -641,20 +640,13 @@ function TeleprompterSession({
   }, [engine, liveSettings])
 
   // F8.3/F8.4 — REMOTE → HOST: ejecuta el comando que llega en
-  // remoteSession.command. remoteSession.remoteUid sale SIEMPRE de la tabla
-  // (get_remote_session, ver remoteSession.ts) — nunca de Presence
-  // directamente, que es pública y cualquiera que conozca el sessionId
-  // podría falsear. Se descarta cualquier comando cuyo senderId no
-  // coincida; si no coincide, se pide reconfirmar remoteUid contra la
-  // tabla (refreshRemoteUid, con su propio límite de una vez cada 2s) por
-  // si el remoto real recién se unió y el comando llegó una fracción de
-  // segundo antes de que remoteUid se actualizara — el comando queda sin
-  // marcar como procesado, así que si la reconfirmación coincide, este
-  // mismo efecto lo ejecuta en la próxima pasada. commandId identifica cada
-  // envío (incluso dos pulsaciones seguidas del mismo tipo generan uno
-  // distinto), y se guarda en memoria el último procesado para no ejecutar
-  // el mismo dos veces si el listener se dispara de nuevo con el mismo
-  // valor.
+  // remoteSession.command. Los comandos solo pueden llegar por la conexión
+  // directa por la red local con el remoto autorizado (remoteUid, ver
+  // remoteSession.ts); igual se descarta cualquiera cuyo senderId no
+  // coincida, como defensa extra. commandId identifica cada envío (incluso
+  // dos pulsaciones seguidas del mismo tipo generan uno distinto), y se
+  // guarda en memoria el último procesado para no ejecutar el mismo dos
+  // veces si el listener se dispara de nuevo con el mismo valor.
   //
   // F8.4 parte A agrega 'seekForward'/'seekBack'/'setSpeed', todos sujetos
   // al mismo guard de senderId de arriba (nada nuevo que autorizar aparte).
@@ -673,19 +665,10 @@ function TeleprompterSession({
   // rango real, o un valor exacto del enum de mirror/textAlign) — cualquier
   // otra cosa descarta el comando entero, nunca se aplica una versión
   // parcial.
-  //
-  // Límite conocido (pendiente para F8.6): los canales de Realtime son
-  // públicos, así que un tercero que conozca el sessionId puede observar
-  // el senderId real del remoto legítimo y reenviar un comando
-  // suplantándolo. Cerrar esto requiere canales privados + autenticar al
-  // remoto ante esa RLS — no se implementa en esta corrección.
   useEffect(() => {
     const command = remoteSession?.command
     if (!command || command.commandId === lastCommandIdRef.current) return
-    if (command.senderId !== remoteSession?.remoteUid) {
-      if (remoteSessionId) refreshRemoteUid(remoteSessionId)
-      return
-    }
+    if (command.senderId !== remoteSession?.remoteUid) return
     lastCommandIdRef.current = command.commandId
     if (command.type === 'play') play()
     else if (command.type === 'pause') pause()
@@ -765,7 +748,6 @@ function TeleprompterSession({
     remoteSession?.command,
     remoteSession?.remoteUid,
     remoteSessionId,
-    refreshRemoteUid,
     play,
     pause,
     togglePlay,
@@ -785,8 +767,8 @@ function TeleprompterSession({
   // Es una capa de throttle propia e independiente del throttle interno de
   // 120ms del motor (EMIT_THROTTLE_MS en teleprompterEngine.ts) — ese sigue
   // existiendo solo para no saturar los renders de React locales; este
-  // efecto decide, aparte, cuándo vale la pena mandar un mensaje de
-  // Broadcast. Los cambios de estado importantes (play/pause/reset/
+  // efecto decide, aparte, cuándo vale la pena mandar un mensaje por la
+  // conexión directa. Los cambios de estado importantes (play/pause/reset/
   // finished/pausa por marcador/velocidad) se publican de inmediato;
   // mientras se reproduce y solo cambia el progreso, se publica como
   // máximo cada PLAYBACK_PUBLISH_INTERVAL_MS. wpm se trata como "cambio

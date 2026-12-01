@@ -1,190 +1,380 @@
-// Transporte P2P opcional sobre WebRTC (DataChannel) para la ruta "caliente"
-// del control remoto — comandos, snapshot de reproducción/calibración,
-// lista de guiones y avisos — cuando host y remoto pueden conectarse
-// directo (misma red casi siempre, a veces incluso entre redes distintas
-// si el NAT lo permite). Pedido explícito del usuario: el control remoto
-// tenía lag perceptible pasando todo por el broadcast de Supabase.
+// Conexión directa teleprompter ↔ control remoto por la RED LOCAL
+// (WebRTC DataChannel). Es el ÚNICO camino por el que viajan los comandos
+// y el estado de reproducción: nada pasa por un servidor ni por internet,
+// así que la demora es la de la WiFi (milisegundos), y solo funciona si
+// los dos dispositivos están en la misma red.
 //
-// Supabase Realtime sigue siendo el ÚNICO canal para: la sesión en sí
-// (crear/leer/unirse/terminar, vía RPC — ver remoteSession.ts) y la
-// señalización WebRTC (intercambio de oferta/respuesta/candidatos ICE, acá
-// abajo) — eso es liviano e infrecuente (un puñado de mensajes chicos al
-// emparejar), nunca lo que generaba el lag reportado. Mientras el
-// DataChannel no esté abierto (negociando, red que bloquea P2P, o
-// directamente sin intentarlo porque el navegador no soporta WebRTC), TODO
-// sigue viajando por el broadcast de Supabase exactamente como antes —
-// este módulo es un ATAJO, nunca un reemplazo: remoteSession.ts decide en
-// cada envío, en el momento, cuál transporte usar; ninguna función pública
-// de ese archivo cambia de firma, así que TeleprompterPage/RemoteControlPage
-// no se enteran de cuál transporte se usó para cada mensaje.
+// Cómo se garantiza "solo misma red":
+//   1. Sin servidores STUN ni TURN (iceServers vacío): ninguno de los dos
+//      lados descubre ni anuncia su IP pública, y no hay relay por el que
+//      el tráfico pueda salir a internet.
+//   2. Solo se anuncian y se aceptan candidatos "host" con dirección local
+//      (IPs privadas 10/8, 172.16/12, 192.168/16, enlace local, IPv6 ULA,
+//      o nombres mDNS ".local", que solo resuelven dentro de la misma red).
+//      Cualquier otro candidato se borra del SDP antes de mandarlo y antes
+//      de aplicarlo (filterSdpToLan).
+//   3. Al abrirse el canal se revisa por getStats() el par de candidatos
+//      que quedó elegido: si el otro extremo resultó tener una dirección
+//      pública (p. ej. un cliente modificado a propósito desde otra red),
+//      se corta la conexión de inmediato.
 //
-// Solo un servidor STUN público (no TURN): ayuda a cada lado a descubrir su
-// IP/puerto público durante la negociación cuando no están en la misma
-// subred exacta (p. ej. AP isolation, doble NAT de un hotspot) — el tráfico
-// de datos en sí nunca pasa por ahí ni por ningún tercero. Si la negociación
-// no prospera (red que bloquea P2P por completo), send() simplemente nunca
-// encuentra el DataChannel abierto y todo sigue por Supabase sin que nadie
-// lo note.
-const ICE_SERVERS: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }]
+// La negociación es "no trickle": se espera a juntar todos los candidatos
+// locales (con iceServers vacío tarda milisegundos) y se manda una sola
+// oferta y una sola respuesta completas — menos mensajes por los relays de
+// señalización (ver remoteSignaling.ts), que limitan la frecuencia.
+//
+// Además hay un latido (ping) propio cada PING_INTERVAL_MS: si el otro
+// lado deja de responder (pantalla apagada, salió de la WiFi), se detecta
+// en pocos segundos en vez de esperar el timeout interno de WebRTC (~30s),
+// y quien corresponda vuelve a negociar solo.
 const DATA_CHANNEL_LABEL = 'robress-remote'
+const GATHER_TIMEOUT_MS = 2500
+// Desde que se aplica la descripción remota, cuánto se espera a que el
+// canal abra antes de concluir que los dos dispositivos no se ven en la
+// red (distinta WiFi, o una red que aísla a los clientes entre sí).
+const CONNECT_TIMEOUT_MS = 10_000
+const PING_INTERVAL_MS = 1500
+const PEER_SILENCE_TIMEOUT_MS = 6000
 
-export type RemoteWireEvent = 'command' | 'playback' | 'calibration' | 'scriptList' | 'notice'
+export type RemoteWireEvent = 'command' | 'playback' | 'calibration' | 'scriptList' | 'notice' | 'ended'
 
 interface WireEnvelope {
-  kind: RemoteWireEvent
-  payload: unknown
+  kind: RemoteWireEvent | 'ping'
+  payload?: unknown
 }
 
-export type WebrtcSignal =
-  | { kind: 'offer'; sdp: RTCSessionDescriptionInit }
-  | { kind: 'answer'; sdp: RTCSessionDescriptionInit }
-  | { kind: 'ice'; candidate: RTCIceCandidateInit }
+// Por qué se cerró un enlace — lo usa remoteSession.ts para decidir qué
+// mensaje mostrar y cuándo reintentar.
+//   - 'different-network': hubo oferta y respuesta, pero los dos
+//     dispositivos no lograron verse por la red local (o el otro extremo
+//     resultó estar fuera de la red local).
+//   - 'lost': estaba abierto y se perdió (pantalla apagada, salió de la
+//     WiFi, recargó la página).
+//   - 'closed': lo cerró este mismo lado a propósito.
+export type LinkCloseReason = 'different-network' | 'lost' | 'closed'
 
-export interface WebrtcLink {
-  // Solo hace algo para el rol 'remote' (arranca la oferta) — el host
-  // nunca ofrece, así que para 'host' es un no-op. Lo llama
-  // remoteSession.ts recién después de confirmar que el canal de
-  // señalización (el mismo canal de Supabase) ya está SUBSCRIBED, para que
-  // sendSignal() tenga dónde mandar la oferta.
-  start(): void
+export interface PeerLink {
+  // Solo el remoto (quien ofrece): crea el DataChannel y la oferta.
+  startAsOfferer(): Promise<void>
+  // Solo el host: aplica la oferta recibida y genera la respuesta.
+  acceptOffer(sdp: RTCSessionDescriptionInit): Promise<void>
+  // Solo el remoto: aplica la respuesta del host.
+  acceptAnswer(sdp: RTCSessionDescriptionInit): Promise<void>
+  hasRemoteDescription(): boolean
   isOpen(): boolean
-  // true si se pudo mandar por el DataChannel — false si no estaba abierto
-  // (el llamador cae a Supabase en ese caso, ver sendWireEvent en
-  // remoteSession.ts).
   send(kind: RemoteWireEvent, payload: unknown): boolean
-  handleSignal(message: WebrtcSignal): void
-  destroy(): void
+  close(): void
 }
 
-interface CreateWebrtcLinkOptions {
-  role: 'host' | 'remote'
-  sendSignal: (message: WebrtcSignal) => void
+interface CreatePeerLinkOptions {
+  // Descripción local COMPLETA (con candidatos ya filtrados a red local),
+  // lista para mandar por la señalización.
+  onLocalDescription: (sdp: RTCSessionDescriptionInit) => void
+  onOpen: () => void
   onMessage: (kind: RemoteWireEvent, payload: unknown) => void
+  onClose: (reason: LinkCloseReason) => void
 }
 
-const isWebrtcSupported = typeof RTCPeerConnection !== 'undefined'
+export function isWebrtcSupported(): boolean {
+  return typeof RTCPeerConnection !== 'undefined'
+}
 
-export function createWebrtcLink({ role, sendSignal, onMessage }: CreateWebrtcLinkOptions): WebrtcLink {
-  if (!isWebrtcSupported) {
-    return { start: () => {}, isOpen: () => false, send: () => false, handleSignal: () => {}, destroy: () => {} }
+// ---------------------------------------------------------------------
+// Direcciones de red local
+// ---------------------------------------------------------------------
+export function isLanAddress(address: string | null | undefined): boolean {
+  if (!address) return false
+  const addr = address.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  if (addr.endsWith('.local')) return true
+  const v4 = addr.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])]
+    if (a === 10) return true
+    if (a === 172 && b >= 16 && b <= 31) return true
+    if (a === 192 && b === 168) return true
+    if (a === 169 && b === 254) return true
+    if (a === 127) return true
+    return false
   }
+  if (addr.includes(':')) {
+    if (addr === '::1') return true
+    // fe80::/10 (enlace local) y fc00::/7 (ULA: fc.. / fd..).
+    if (/^fe[89ab][0-9a-f]?:/.test(addr)) return true
+    if (/^f[cd][0-9a-f]{0,2}:/.test(addr)) return true
+    return false
+  }
+  return false
+}
 
-  let pc: RTCPeerConnection | null = null
-  let dataChannel: RTCDataChannel | null = null
-  let negotiating = false
+// "candidate:<foundation> <component> <transport> <priority> <address> <port> typ <type> ..."
+function isLanCandidateLine(line: string): boolean {
+  const body = line.replace(/^a=/, '').replace(/^candidate:/, '')
+  const parts = body.split(/\s+/)
+  const address = parts[4]
+  const typIndex = parts.indexOf('typ')
+  const type = typIndex >= 0 ? parts[typIndex + 1] : undefined
+  return type === 'host' && isLanAddress(address)
+}
 
-  function wireDataChannel(dc: RTCDataChannel): void {
-    dataChannel = dc
-    dc.onmessage = (event: MessageEvent<string>) => {
-      try {
-        const envelope = JSON.parse(event.data) as WireEnvelope
-        onMessage(envelope.kind, envelope.payload)
-      } catch {
-        // Mensaje corrupto o de un protocolo viejo/nuevo — se descarta,
-        // nunca rompe la conexión (mismo criterio que el resto de los
-        // parsers de este módulo con datos que no controla el otro
-        // extremo).
+export function filterSdpToLan(sdp: string): string {
+  return sdp
+    .split(/\r\n|\n/)
+    .filter((line) => !line.startsWith('a=candidate:') || isLanCandidateLine(line))
+    .join('\r\n')
+}
+
+function filterDescription(desc: RTCSessionDescriptionInit): RTCSessionDescriptionInit {
+  return { type: desc.type, sdp: desc.sdp ? filterSdpToLan(desc.sdp) : desc.sdp }
+}
+
+// Espera a tener los candidatos locales. Sin STUN, todos los candidatos
+// "host" salen casi juntos en los primeros milisegundos, pero algunos
+// navegadores (Chromium) nunca marcan la recolección como 'complete' — por
+// eso, además de 'complete', se da por terminada GATHER_SETTLE_MS después
+// del último candidato recibido, con GATHER_TIMEOUT_MS como tope.
+const GATHER_SETTLE_MS = 350
+
+function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, GATHER_TIMEOUT_MS)
+    let settleTimer: ReturnType<typeof setTimeout> | null = null
+    function done() {
+      clearTimeout(timer)
+      if (settleTimer) clearTimeout(settleTimer)
+      pc.removeEventListener('icegatheringstatechange', onChange)
+      pc.removeEventListener('icecandidate', onCandidate)
+      resolve()
+    }
+    function onChange() {
+      if (pc.iceGatheringState === 'complete') done()
+    }
+    function onCandidate(event: RTCPeerConnectionIceEvent) {
+      if (!event.candidate) {
+        done()
+        return
       }
+      if (settleTimer) clearTimeout(settleTimer)
+      settleTimer = setTimeout(done, GATHER_SETTLE_MS)
     }
-  }
+    pc.addEventListener('icegatheringstatechange', onChange)
+    pc.addEventListener('icecandidate', onCandidate)
+    // Candidatos que ya salieron antes de empezar a escuchar.
+    if (pc.localDescription?.sdp.includes('a=candidate:')) settleTimer = setTimeout(done, GATHER_SETTLE_MS)
+  })
+}
 
-  function ensurePeerConnection(): RTCPeerConnection {
-    if (pc) return pc
-    const connection = new RTCPeerConnection({ iceServers: ICE_SERVERS })
-    connection.onicecandidate = (event) => {
-      if (event.candidate) sendSignal({ kind: 'ice', candidate: event.candidate.toJSON() })
+// Revisa el par de candidatos elegido: si el otro extremo no es una
+// dirección local, el enlace no se acepta. Si el navegador no expone la
+// dirección (mDNS ofuscado), se acepta: con los candidatos ya filtrados y
+// sin STUN/TURN, un par sin dirección visible solo puede ser local.
+async function isSelectedPairLocal(pc: RTCPeerConnection): Promise<boolean> {
+  try {
+    const stats = await pc.getStats()
+    let pairId: string | undefined
+    stats.forEach((report) => {
+      if (report.type === 'transport' && report.selectedCandidatePairId) pairId = report.selectedCandidatePairId
+    })
+    let pair: RTCIceCandidatePairStats | undefined
+    if (pairId) pair = stats.get(pairId) as RTCIceCandidatePairStats | undefined
+    if (!pair) {
+      stats.forEach((report) => {
+        if (report.type === 'candidate-pair' && report.state === 'succeeded' && (report.nominated || report.selected)) {
+          pair = report as RTCIceCandidatePairStats
+        }
+      })
     }
-    // Solo lo usa el host: es quien recibe el DataChannel que crea el
-    // remoto (ver startAsOfferer) en vez de crear el suyo propio.
-    connection.ondatachannel = (event) => wireDataChannel(event.channel)
-    pc = connection
-    return connection
+    if (!pair) return true
+    const remote = stats.get(pair.remoteCandidateId) as
+      | { candidateType?: string; address?: string; ip?: string }
+      | undefined
+    if (!remote) return true
+    if (remote.candidateType === 'relay' || remote.candidateType === 'srflx') return false
+    const address = remote.address ?? remote.ip
+    if (!address) return true
+    return isLanAddress(address)
+  } catch {
+    return true
   }
+}
 
-  // El remoto siempre ofrece: es el lado que recién se unió (ver
-  // joinSessionAsRemote en remoteSession.ts), así que es el que tiene
-  // sentido que inicie la negociación apenas se confirma la unión — el
-  // host, del otro lado, solo queda escuchando una oferta que puede llegar
-  // en cualquier momento después de eso.
-  async function startAsOfferer(): Promise<void> {
-    if (negotiating) return
-    negotiating = true
+export function createPeerLink({ onLocalDescription, onOpen, onMessage, onClose }: CreatePeerLinkOptions): PeerLink {
+  const pc = new RTCPeerConnection({ iceServers: [] })
+  let channel: RTCDataChannel | null = null
+  let closed = false
+  let opened = false
+  let remoteDescriptionSet = false
+  let connectTimer: ReturnType<typeof setTimeout> | null = null
+  let pingTimer: ReturnType<typeof setInterval> | null = null
+  let lastHeardAt = 0
+  // El enlace se da por abierto recién cuando se cumplen las DOS cosas:
+  //   - verifiedLocal: ESTE lado comprobó (getStats) que el otro está en la
+  //     red local;
+  //   - peerReady: llegó algo del otro lado — y el otro solo empieza a
+  //     mandar (su primer ping) después de pasar SU propia verificación.
+  // Así ninguno de los dos muestra "Conectado" un instante para después
+  // cortarse si el otro extremo lo rechaza.
+  let verifiedLocal = false
+  let peerReady = false
+  // Lo que llega antes de abrir (el otro lado ya se considera abierto y
+  // manda enseguida su estado inicial) se guarda y se entrega al abrir.
+  let pendingBeforeOpen: WireEnvelope[] = []
+
+  function finish(reason: LinkCloseReason): void {
+    if (closed) return
+    closed = true
+    if (connectTimer) clearTimeout(connectTimer)
+    if (pingTimer) clearInterval(pingTimer)
+    connectTimer = null
+    pingTimer = null
     try {
-      const connection = ensurePeerConnection()
-      wireDataChannel(connection.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true }))
-      const offer = await connection.createOffer()
-      await connection.setLocalDescription(offer)
-      sendSignal({ kind: 'offer', sdp: offer })
-    } catch (err) {
-      console.error('[remote-webrtc] no se pudo iniciar la oferta P2P:', err)
-    }
-  }
-
-  async function handleOffer(sdp: RTCSessionDescriptionInit): Promise<void> {
-    if (role !== 'host') return // el host nunca ofrece, el remoto nunca contesta una oferta
-    try {
-      const connection = ensurePeerConnection()
-      await connection.setRemoteDescription(sdp)
-      const answer = await connection.createAnswer()
-      await connection.setLocalDescription(answer)
-      sendSignal({ kind: 'answer', sdp: answer })
-    } catch (err) {
-      console.error('[remote-webrtc] no se pudo responder la oferta P2P:', err)
-    }
-  }
-
-  async function handleAnswer(sdp: RTCSessionDescriptionInit): Promise<void> {
-    if (role !== 'remote' || !pc) return
-    try {
-      await pc.setRemoteDescription(sdp)
-    } catch (err) {
-      console.error('[remote-webrtc] no se pudo aplicar la respuesta P2P:', err)
-    }
-  }
-
-  async function handleIce(candidate: RTCIceCandidateInit): Promise<void> {
-    if (!pc) return
-    try {
-      await pc.addIceCandidate(candidate)
+      channel?.close()
     } catch {
-      // Un candidato puede llegar antes de setRemoteDescription por el
-      // orden de entrega (trickle ICE) — se descarta ese candidato puntual,
-      // no rompe la negociación entera (WebRTC tolera perder alguno).
+      /* ya cerrado */
     }
+    try {
+      pc.close()
+    } catch {
+      /* ya cerrado */
+    }
+    onClose(reason)
+  }
+
+  function startConnectTimer(): void {
+    if (connectTimer || opened) return
+    connectTimer = setTimeout(() => {
+      connectTimer = null
+      if (!opened) finish('different-network')
+    }, CONNECT_TIMEOUT_MS)
+  }
+
+  function maybeOpen(): void {
+    if (closed || opened || !verifiedLocal || !peerReady) return
+    opened = true
+    if (connectTimer) clearTimeout(connectTimer)
+    connectTimer = null
+    const pending = pendingBeforeOpen
+    pendingBeforeOpen = []
+    onOpen()
+    for (const envelope of pending) {
+      if (closed) return
+      onMessage(envelope.kind as RemoteWireEvent, envelope.payload)
+    }
+  }
+
+  async function handleChannelOpen(): Promise<void> {
+    if (closed || verifiedLocal) return
+    if (!(await isSelectedPairLocal(pc))) {
+      console.warn('[remote-webrtc] el otro dispositivo no está en la red local: se corta la conexión')
+      finish('different-network')
+      return
+    }
+    if (closed) return
+    verifiedLocal = true
+    lastHeardAt = Date.now()
+    sendEnvelope({ kind: 'ping' })
+    pingTimer = setInterval(() => {
+      if (closed) return
+      if (Date.now() - lastHeardAt > PEER_SILENCE_TIMEOUT_MS) {
+        finish(opened ? 'lost' : 'different-network')
+        return
+      }
+      sendEnvelope({ kind: 'ping' })
+    }, PING_INTERVAL_MS)
+    maybeOpen()
+  }
+
+  function wireChannel(dc: RTCDataChannel): void {
+    channel = dc
+    dc.onopen = () => void handleChannelOpen()
+    dc.onclose = () => {
+      if (!closed) finish(opened ? 'lost' : 'different-network')
+    }
+    dc.onmessage = (event: MessageEvent) => {
+      lastHeardAt = Date.now()
+      peerReady = true
+      if (typeof event.data !== 'string') return
+      let envelope: WireEnvelope
+      try {
+        envelope = JSON.parse(event.data) as WireEnvelope
+      } catch {
+        return
+      }
+      if (envelope.kind !== 'ping') {
+        if (!opened) {
+          if (pendingBeforeOpen.length < 50) pendingBeforeOpen.push(envelope)
+        } else {
+          onMessage(envelope.kind, envelope.payload)
+        }
+      }
+      maybeOpen()
+    }
+    if (dc.readyState === 'open') void handleChannelOpen()
+  }
+
+  function sendEnvelope(envelope: WireEnvelope): boolean {
+    if (!channel || channel.readyState !== 'open') return false
+    try {
+      channel.send(JSON.stringify(envelope))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  pc.ondatachannel = (event) => wireChannel(event.channel)
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'failed') finish(opened ? 'lost' : 'different-network')
+  }
+
+  async function publishLocalDescription(): Promise<void> {
+    await waitForIceGathering(pc)
+    if (closed || !pc.localDescription) return
+    onLocalDescription(filterDescription(pc.localDescription.toJSON()))
   }
 
   return {
-    start() {
-      if (role === 'remote') void startAsOfferer()
+    async startAsOfferer() {
+      try {
+        wireChannel(pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true }))
+        await pc.setLocalDescription(await pc.createOffer())
+        await publishLocalDescription()
+      } catch (err) {
+        console.error('[remote-webrtc] no se pudo crear la oferta:', err)
+        finish('closed')
+      }
     },
-    isOpen: () => dataChannel?.readyState === 'open',
+    async acceptOffer(sdp) {
+      try {
+        await pc.setRemoteDescription(filterDescription(sdp))
+        remoteDescriptionSet = true
+        startConnectTimer()
+        await pc.setLocalDescription(await pc.createAnswer())
+        await publishLocalDescription()
+      } catch (err) {
+        console.error('[remote-webrtc] no se pudo responder la oferta:', err)
+        finish('closed')
+      }
+    },
+    async acceptAnswer(sdp) {
+      if (remoteDescriptionSet || closed) return
+      try {
+        remoteDescriptionSet = true
+        await pc.setRemoteDescription(filterDescription(sdp))
+        startConnectTimer()
+      } catch (err) {
+        console.error('[remote-webrtc] no se pudo aplicar la respuesta:', err)
+        finish('closed')
+      }
+    },
+    hasRemoteDescription: () => remoteDescriptionSet,
+    isOpen: () => opened && !closed && channel?.readyState === 'open',
     send(kind, payload) {
-      if (dataChannel?.readyState !== 'open') return false
-      try {
-        dataChannel.send(JSON.stringify({ kind, payload } satisfies WireEnvelope))
-        return true
-      } catch {
-        return false
-      }
+      if (!opened || closed) return false
+      return sendEnvelope({ kind, payload })
     },
-    handleSignal(message) {
-      if (message.kind === 'offer') void handleOffer(message.sdp)
-      else if (message.kind === 'answer') void handleAnswer(message.sdp)
-      else if (message.kind === 'ice') void handleIce(message.candidate)
-    },
-    destroy() {
-      try {
-        dataChannel?.close()
-      } catch {
-        /* no-op: ya puede estar cerrado */
-      }
-      try {
-        pc?.close()
-      } catch {
-        /* no-op: ya puede estar cerrado */
-      }
-      dataChannel = null
-      pc = null
+    close() {
+      finish('closed')
     },
   }
 }

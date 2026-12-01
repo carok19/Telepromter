@@ -212,13 +212,19 @@ export function HelpPage() {
           <p>Escaneá ese código con otro celular — el que vas a usar para manejar la lectura desde afuera. Se emparejan solos, sin cables.</p>
           <p>Desde el control remoto podés: reproducir y pausar, avanzar o retroceder unos segundos, cambiar la velocidad, ajustar la calibración en vivo, y elegir qué guion mostrar.</p>
           <p>
-            Los dos dispositivos necesitan internet: el emparejamiento se hace a través de un servidor, no es una
-            conexión directa entre los dos celulares.
+            <strong className="text-gray-100">Los dos celulares tienen que estar conectados a la misma red WiFi.</strong>{' '}
+            La conexión es directa entre los dos por la WiFi: los comandos no pasan por internet, así que responde al
+            instante, y nadie puede controlar el teleprompter desde otro lugar aunque tenga el código. Si uno está en
+            otra red o con datos móviles, el control no se conecta.
+          </p>
+          <p>
+            Solo el primer contacto entre los dos celulares (unos segundos al escanear el QR) necesita que la WiFi
+            tenga internet.
           </p>
           <p>
             Si el control remoto dice <strong className="text-gray-100">"Reconectando con el teleprompter…"</strong>:
-            el teleprompter perdió la conexión un momento (por ejemplo, se recargó la página) y está volviendo solo.
-            No hace falta que hagas nada, esperá unos segundos.
+            el teleprompter perdió la conexión un momento (por ejemplo, se recargó la página o se bloqueó la pantalla)
+            y está volviendo solo. No hace falta que hagas nada, esperá unos segundos.
           </p>
           <p>
             Si dice <strong className="text-gray-100">"Sesión finalizada"</strong> o{' '}
@@ -256,8 +262,8 @@ export function HelpPage() {
             <li><strong className="text-gray-100">iPhone (Safari):</strong> tocá el ícono de compartir y elegí "Agregar a pantalla de inicio".</li>
           </ul>
           <p>
-            Sin internet podés seguir leyendo y reproduciendo los guiones que ya tenías guardados. Lo único que
-            necesita internet es el control remoto, porque empareja los dos dispositivos a través de un servidor.
+            Sin internet podés seguir leyendo y reproduciendo los guiones que ya tenías guardados. El control remoto
+            funciona por la WiFi, pero necesita internet unos segundos para el primer contacto entre los dos celulares.
           </p>
         </AccordionSection>
 
@@ -285,10 +291,12 @@ export function HelpPage() {
             </p>
           </div>
           <div>
-            <p className="font-semibold text-gray-100">El código QR no hace nada al escanearlo</p>
+            <p className="font-semibold text-gray-100">El código QR no conecta</p>
             <p className="mt-1">
-              Confirmá que el celular que escanea tenga internet. También puede que hayan pasado más de dos horas
-              desde que se generó el código — expira solo, por seguridad. Volvé al teleprompter y generá uno nuevo.
+              Confirmá que los dos celulares estén conectados a la misma red WiFi (no datos móviles) y que el
+              teleprompter siga mostrando la pantalla de control remoto. Algunas redes públicas (hoteles, cafés) no
+              dejan que los dispositivos se vean entre sí: en ese caso usá otra WiFi o compartí internet desde uno de
+              los dos celulares y conectá el otro a esa red.
             </p>
           </div>
         </AccordionSection>

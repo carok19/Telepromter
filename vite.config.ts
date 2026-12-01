@@ -46,15 +46,11 @@ export default defineConfig({
         // que TODAS las rutas funcionen sin conexión, sin necesitar
         // ninguna estrategia de runtime caching para navegación.
         globPatterns: ['**/*.{js,css,html,svg,png,ico,webmanifest}'],
-        // A PROPÓSITO no hay ningún `runtimeCaching` acá: Supabase (las
-        // llamadas RPC de control remoto y el websocket de Realtime) NUNCA
-        // debe pasar por el service worker, ni cachearse. Sin una regla de
-        // runtimeCaching que lo intercepte, esas peticiones simplemente
-        // siguen de largo — el SW ni se entera. El websocket de Realtime,
-        // aparte, ni siquiera es interceptable por un service worker (solo
-        // intercepta eventos `fetch`). No agregar una regla de
-        // runtimeCaching para *.supabase.co sin volver a leer este
-        // comentario primero.
+        // A PROPÓSITO no hay ningún `runtimeCaching` acá: el control
+        // remoto usa WebSockets (señalización, ver remoteSignaling.ts) y una
+        // conexión WebRTC directa por la red local — ninguno de los dos pasa
+        // por el service worker (solo intercepta eventos `fetch`), y no debe
+        // cachearse nada de eso.
       },
     }),
   ],

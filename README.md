@@ -14,6 +14,7 @@ Proyecto en **Fase 0 (setup)**. Ver historial de commits y reportes de fase para
 - Zustand — estado global
 - React Router
 - vite-plugin-pwa (instalado, se configura en Fase 5)
+- Control remoto: conexión directa WebRTC solo por la red local (misma WiFi), sin base de datos ni backend propio — ver `src/services/remoteSession.ts`
 
 ## Desarrollo
 
